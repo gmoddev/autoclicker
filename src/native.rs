@@ -204,6 +204,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(Name: *const u16) -> isize;
+    pub fn GetSystemDirectoryW(Buffer: *mut u16, Size: u32) -> u32;
     pub fn MoveFileExW(Old: *const u16, New: *const u16, Flags: u32) -> i32;
     pub fn SetErrorMode(Mode: u32) -> u32;
     pub fn CreateMutexW(Attributes: *const c_void, Owner: i32, Name: *const u16) -> isize;

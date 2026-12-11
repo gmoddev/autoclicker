@@ -1888,12 +1888,17 @@ impl App {
             self.UpdateStaged = false;
             return;
         }
-        let Installed = std::env::current_exe()
-            .ok()
-            .and_then(|P| P.canonicalize().ok())
-            == lifecycle::InstalledExe()
-                .ok()
-                .and_then(|P| P.canonicalize().ok());
+        if lifecycle::HasStagedUpdate() {
+            self.UpdateStaged = true;
+            self.Status(if lifecycle::CurrentScope() == lifecycle::Scope::Machine {
+                "An update is ready. Open Settings and select Install update."
+            } else {
+                "An update is ready. It will install when you exit PulseClick."
+            });
+            return;
+        }
+        let Installed =
+            std::env::current_exe().is_ok_and(|P| lifecycle::ScopeForPath(&P).is_some());
         if !Installed {
             lifecycle::Log(
                 "[PulseClick:Updates] Automatic updates are available for installed copies.",
@@ -1919,7 +1924,11 @@ impl App {
             updates::Status::Staged => {
                 self.UpdateStaged = true;
                 if !self.Active && self.Recording.is_none() {
-                    self.Status("An update is ready. It will install when you exit PulseClick.");
+                    self.Status(if lifecycle::CurrentScope() == lifecycle::Scope::Machine {
+                        "An update is ready. Open Settings and select Install update."
+                    } else {
+                        "An update is ready. It will install when you exit PulseClick."
+                    });
                 }
             }
             updates::Status::Unavailable(E) | updates::Status::Failed(_, E) => {
@@ -3080,6 +3089,14 @@ mod tests {
             assert!(TextOf(setup::AUTOSTART).contains("sign in"));
             assert!(TextOf(setup::BACKGROUND).contains("system tray"));
             assert!(TextOf(setup::UPDATES).contains("automatically"));
+            assert!(TextOf(setup::ALL_USERS).contains("all users"));
+            SendMessageW(GetDlgItem(Setup as isize, setup::ALL_USERS), 0xf1, 1, 0);
+            SendMessageW(Setup as isize, 0x111, setup::ALL_USERS as usize, 0);
+            assert!(TextOf(405).contains("qck\\PulseClick"));
+            assert!(TextOf(405).contains(&std::env::var("ProgramFiles").unwrap()));
+            SendMessageW(GetDlgItem(Setup as isize, setup::ALL_USERS), 0xf1, 0, 0);
+            SendMessageW(Setup as isize, 0x111, setup::ALL_USERS as usize, 0);
+            assert!(TextOf(405).contains(&std::env::var("LOCALAPPDATA").unwrap()));
             preview::Render(Setup as isize, "TestResults/Installer.bmp");
             DestroyWindow(Setup as isize);
             // Buttons keep their full height in both layouts, and fit inside the client area.

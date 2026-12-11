@@ -20,6 +20,8 @@ pub const AUTOSTART: i32 = 403;
 const ACTION: i32 = 404;
 const STATUS: i32 = 405;
 const CANCEL: i32 = 406;
+pub const ALL_USERS: i32 = 407;
+const APPLY_UPDATE: i32 = 408;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Mode {
     Install,
@@ -27,6 +29,7 @@ pub enum Mode {
     Uninstall,
 }
 struct Context {
+    InstallScope: Cell<lifecycle::Scope>,
     Mode: Mode,
     Parent: HWND,
     Font: Cell<HFONT>,
@@ -126,7 +129,13 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     Mode::Uninstall => "Uninstall PulseClick",
                 };
                 Make("STATIC", Title, 0, 0, 24, 20, 480, 28);
-                let P = Preferences::Load();
+                let mut P = Preferences::Load();
+                if C.Mode == Mode::Install && std::env::args().any(|A| A == "--complete-install") {
+                    let Args = std::env::args().collect::<Vec<_>>();
+                    P.Background = Args.iter().any(|A| A == "--setup-background=true");
+                    P.Updates = Args.iter().any(|A| A == "--setup-updates=true");
+                    P.AutoStart = Args.iter().any(|A| A == "--setup-autostart=true");
+                }
                 if C.Mode != Mode::Uninstall {
                     for (Id, Text, Checked, Y) in [
                         (
@@ -165,16 +174,38 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                         );
                     }
                 }
+                if C.Mode == Mode::Install {
+                    let Machine = std::env::args().any(|A| A == "--install-all-users");
+                    let H = Make(
+                        "BUTTON",
+                        "Install for all users (requires administrator access)",
+                        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                        ALL_USERS,
+                        24,
+                        174,
+                        480,
+                        26,
+                    );
+                    SendMessageW(H, BM_SETCHECK, Machine as usize, 0);
+                    EnableWindow(H, (!lifecycle::IsAdministrator() || !Machine) as i32);
+                }
                 let Note = if C.Mode == Mode::Uninstall {
                     "Your saved profiles and preferences will be kept."
+                } else if C.Mode == Mode::Install {
+                    "Unchecked installs just for you. Startup and tray choices apply to your Windows account."
+                } else if lifecycle::CurrentScope() == lifecycle::Scope::Machine {
+                    "Updates download automatically. Use Install update to approve replacement. Startup stays quiet."
                 } else {
                     "Hiding keeps PulseClick available in the tray. Updates install when you exit. Startup runs quietly and never starts clicking."
                 };
-                Make("STATIC", Note, 0, 0, 24, 192, 480, 52);
+                Make("STATIC", Note, 0, 0, 24, 204, 480, 42);
+                let Destination = lifecycle::InstallDirectory()
+                    .map(|P| format!("Install folder: {}", P.display()))
+                    .unwrap_or_else(|E| E);
                 Make(
                     "STATIC",
                     if C.Mode == Mode::Install {
-                        "Installs for your Windows account. No administrator prompt."
+                        &Destination
                     } else {
                         "You can change these choices at any time. Profiles are kept when you uninstall."
                     },
@@ -194,11 +225,27 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     },
                     WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                     ACTION,
-                    304,
+                    244,
                     330,
-                    100,
+                    160,
                     32,
                 );
+                if C.Mode == Mode::Preferences {
+                    let Update = Make(
+                        "BUTTON",
+                        "Install update",
+                        WS_TABSTOP | BS_PUSHBUTTON as u32,
+                        APPLY_UPDATE,
+                        24,
+                        330,
+                        150,
+                        32,
+                    );
+                    EnableWindow(Update, lifecycle::HasStagedUpdate() as i32);
+                }
+                if C.Mode == Mode::Install && std::env::args().any(|A| A == "--complete-install") {
+                    PostMessageW(Window, WM_COMMAND, ACTION as usize, 0);
+                }
                 Make(
                     "BUTTON",
                     "Cancel",
@@ -213,6 +260,34 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
             }
             WM_COMMAND => {
                 let Id = (W & 0xffff) as i32;
+                if Id == ALL_USERS {
+                    let Scope = if SendMessageW(GetDlgItem(Window, ALL_USERS), BM_GETCHECK, 0, 0)
+                        == BST_CHECKED as isize
+                    {
+                        lifecycle::Scope::Machine
+                    } else {
+                        lifecycle::Scope::User
+                    };
+                    if let Ok(Path) = lifecycle::InstallDirectoryFor(Scope) {
+                        SetWindowTextW(
+                            GetDlgItem(Window, STATUS),
+                            Wide(&format!("Install folder: {}", Path.display())).as_ptr(),
+                        );
+                    }
+                    return 0;
+                }
+                if Id == APPLY_UPDATE {
+                    match lifecycle::StartMaintenanceWithConsent(true) {
+                        Ok(()) => {
+                            PostMessageW(C.Parent, lifecycle::EXIT_APP, 0, 0);
+                            DestroyWindow(Window);
+                        }
+                        Err(E) => {
+                            SetWindowTextW(GetDlgItem(Window, STATUS), Wide(&E).as_ptr());
+                        }
+                    }
+                    return 0;
+                }
                 if Id == CANCEL {
                     DestroyWindow(Window);
                     return 0;
@@ -222,7 +297,12 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                 }
                 EnableWindow(GetDlgItem(Window, ACTION), 0);
                 if C.Installed.get() {
-                    let R = lifecycle::InstalledExe().and_then(|P| lifecycle::Launch(&P, false));
+                    if C.InstallScope.get() == lifecycle::Scope::Machine {
+                        DestroyWindow(Window);
+                        return 0;
+                    }
+                    let R = lifecycle::InstallDirectoryFor(C.InstallScope.get())
+                        .and_then(|P| lifecycle::Launch(&P.join("PulseClick.exe"), false));
                     C.Busy.set(false);
                     EnableWindow(GetDlgItem(Window, ACTION), 1);
                     if let Err(E) = R {
@@ -240,8 +320,40 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     AutoStart: SendMessageW(GetDlgItem(Window, AUTOSTART), BM_GETCHECK, 0, 0)
                         == BST_CHECKED as isize,
                 };
+                let Scope = if SendMessageW(GetDlgItem(Window, ALL_USERS), BM_GETCHECK, 0, 0)
+                    == BST_CHECKED as isize
+                {
+                    lifecycle::Scope::Machine
+                } else {
+                    lifecycle::Scope::User
+                };
+                C.InstallScope.set(Scope);
+                if C.Mode == Mode::Install
+                    && Scope == lifecycle::Scope::Machine
+                    && !lifecycle::IsAdministrator()
+                {
+                    let Result = (|| {
+                        let Sid = lifecycle::CurrentUserSid()?;
+                        let Args=format!("--install-all-users --complete-install --setup-background={} --setup-updates={} --setup-autostart={} --setup-data-directory \"{}\" --setup-user-sid {Sid} --setup-user-shortcut \"{}\"",P.Background,P.Updates,P.AutoStart,lifecycle::DataDirectory().display(),lifecycle::UserShortcut()?.display());
+                        lifecycle::Elevate(
+                            &std::env::current_exe().map_err(|E| E.to_string())?,
+                            &Args,
+                        )
+                    })();
+                    match Result {
+                        Ok(()) => {
+                            DestroyWindow(Window);
+                        }
+                        Err(E) => {
+                            C.Busy.set(false);
+                            EnableWindow(GetDlgItem(Window, ACTION), 1);
+                            SetWindowTextW(GetDlgItem(Window, STATUS), Wide(&E).as_ptr());
+                        }
+                    }
+                    return 0;
+                }
                 let Result = match C.Mode {
-                    Mode::Install => lifecycle::Install(P).map(|_| ()),
+                    Mode::Install => lifecycle::Install(P, Scope).map(|_| ()),
                     Mode::Preferences => std::env::current_exe()
                         .map_err(|E| E.to_string())
                         .and_then(|Exe| P.Save(&Exe)),
@@ -252,14 +364,33 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                 match Result {
                     Ok(()) => {
                         if C.Mode == Mode::Install {
+                            for Id in [BACKGROUND, UPDATES, AUTOSTART, ALL_USERS] {
+                                EnableWindow(GetDlgItem(Window, Id), 0);
+                            }
                             C.Installed.set(true);
                             SetWindowTextW(
                                 GetDlgItem(Window, STATUS),
-                                Wide("Installed. Your choices have been saved.").as_ptr(),
+                                Wide(&format!(
+                                    "Installed in {}. {}",
+                                    lifecycle::InstallDirectoryFor(Scope)
+                                        .map(|P| P.display().to_string())
+                                        .unwrap_or_default(),
+                                    if Scope == lifecycle::Scope::Machine {
+                                        "Open PulseClick from the Start menu."
+                                    } else {
+                                        "Your choices have been saved."
+                                    }
+                                ))
+                                .as_ptr(),
                             );
                             SetWindowTextW(
                                 GetDlgItem(Window, ACTION),
-                                Wide("Open PulseClick").as_ptr(),
+                                Wide(if Scope == lifecycle::Scope::Machine {
+                                    "Finish"
+                                } else {
+                                    "Open PulseClick"
+                                })
+                                .as_ptr(),
                             );
                             SetWindowTextW(GetDlgItem(Window, CANCEL), Wide("Close").as_ptr());
                         } else {
@@ -380,6 +511,7 @@ pub fn OpenWithVisibility(Parent: HWND, Mode: Mode, Visible: bool) -> Result<HWN
         }
         let Claimed = Arc::new(AtomicBool::new(false));
         let Context = Box::new(Context {
+            InstallScope: Cell::new(lifecycle::CurrentScope()),
             Mode,
             Parent,
             Font: Cell::new(null_mut()),
@@ -450,24 +582,68 @@ pub fn Run(Mode: Mode) -> Result<(), String> {
 }
 pub fn Route() -> Result<bool, String> {
     let Args = std::env::args().collect::<Vec<_>>();
+    if Args.iter().any(|A| A == "--prepare-machine-maintenance") {
+        lifecycle::PrepareMachineMaintenance()?;
+        return Ok(true);
+    }
     if Args.iter().any(|A| A == "--apply-maintenance") {
         lifecycle::ApplyMaintenance()?;
         return Ok(true);
     }
     if Args.iter().any(|A| A == "--uninstall") {
+        if lifecycle::CurrentScope() == lifecycle::Scope::Machine && !lifecycle::IsAdministrator() {
+            let Sid = lifecycle::CurrentUserSid()?;
+            lifecycle::Elevate(
+                &std::env::current_exe().map_err(|E| E.to_string())?,
+                &format!(
+                    "--uninstall --setup-data-directory \"{}\" --setup-user-sid {Sid} --setup-user-shortcut \"{}\"",
+                    lifecycle::DataDirectory().display(),lifecycle::UserShortcut()?.display()
+                ),
+            )?;
+            return Ok(true);
+        }
         Run(Mode::Uninstall)?;
         return Ok(true);
     }
-    let Setup = std::env::current_exe()
-        .ok()
-        .and_then(|P| {
-            P.file_stem()
-                .map(|S| S.to_string_lossy().to_ascii_lowercase())
-        })
-        .is_some_and(|S| S == "pulseclicksetup" || S.starts_with("pulseclicksetup-"));
-    if Setup || Args.iter().any(|A| A == "--install") {
+    let Setup = std::env::current_exe().is_ok_and(|P| IsSetup(&P));
+    if Setup
+        || Args
+            .iter()
+            .any(|A| A == "--install" || A == "--install-all-users")
+    {
         Run(Mode::Install)?;
         return Ok(true);
     }
-    Ok(false)
+    lifecycle::MigrateLegacy()
+}
+fn IsSetup(Path: &std::path::Path) -> bool {
+    let Some(Stem) = Path.file_stem() else {
+        return false;
+    };
+    let Name = Stem.to_string_lossy().to_ascii_lowercase();
+    Name.strip_prefix("pulseclicksetup")
+        .is_some_and(|Suffix| Suffix.is_empty() || Suffix.starts_with([' ', '-', '_', '(']))
+}
+#[cfg(test)]
+mod Tests {
+    use super::*;
+    #[test]
+    fn DownloadRenamesStillOpenSetup() {
+        for Name in [
+            "PulseClickSetup.exe",
+            "PulseClickSetup (2).exe",
+            "PulseClickSetup-1.exe",
+            "PULSECLICKSETUP (10).EXE",
+            "PulseClickSetup_2.exe",
+        ] {
+            assert!(IsSetup(std::path::Path::new(Name)), "{Name}");
+        }
+        for Name in [
+            "PulseClick.exe",
+            "PulseClickMaintenance.exe",
+            "PulseClickSetupHelper.exe",
+        ] {
+            assert!(!IsSetup(std::path::Path::new(Name)), "{Name}");
+        }
+    }
 }

@@ -10,7 +10,14 @@ PulseClick is a small Windows auto clicker written in Rust. It supports keyboard
 - **Hide when closed:** clicking X hides the window instead of exiting PulseClick.
 - **Automatic updates:** download verified updates in the background and install them when you exit.
 
-Setup installs for your Windows account without an administrator prompt. It adds a Start menu shortcut and an entry in Windows Installed apps. You can change these options later using **Settings**.
+Choose an installation scope in setup:
+
+- **Just me:** leave **Install for all users** unchecked. Installs in `%LOCALAPPDATA%\qck\PulseClick` without an administrator prompt.
+- **All users:** check **Install for all users**. Installs in `%ProgramFiles%\qck\PulseClick` with Windows administrator approval and a shared Start menu shortcut.
+
+Setup shows the destination before installing and copies the application there as `PulseClick.exe`. The downloaded setup file is not the installed application. Download names such as `PulseClickSetup (2).exe` still open setup. All-users setup finishes without launching the app as administrator; open PulseClick from the Start menu.
+
+Startup, tray, update preferences, and profiles belong to your Windows account in either scope. You can change them later using **Settings**. Existing installations in `%LOCALAPPDATA%\Programs\PulseClick` move to the new per-user path when the updated application starts. Profiles stay in their existing data folder.
 
 Close an older copy before installing. Your existing profiles carry over. Starting PulseClick, including at sign-in, never starts clicking on its own.
 
@@ -53,7 +60,7 @@ Create, duplicate, rename, and save profiles in the side panel. Each profile inc
 
 **Record clicks** captures physical mouse clicks outside PulseClick after a one-second preparation period. It records positions, buttons, and timing. F12 finishes recording. Playback uses those recorded positions and delays. Its cycle limit counts complete recording loops; **Until stopped** continues until stopped. Typing, dragging, and scrolling are not recorded.
 
-Profiles and preferences are stored in `%LOCALAPPDATA%\PulseClick`. The installed executable is in `%LOCALAPPDATA%\Programs\PulseClick`. Uninstalling keeps your profiles and preferences, and removes the app's startup entry and shortcut.
+Profiles and preferences are stored in `%LOCALAPPDATA%\PulseClick`. Installed program files use the `qck\PulseClick` folder under the selected installation root. Uninstalling keeps your profiles and preferences and removes the installation's registration, shortcut, and your startup entry.
 
 Version 1.6 reads existing profiles and saves an extended format. Before converting an older file, it keeps a `profiles-v1-backup.txt` copy in that folder. Older versions cannot read the new format.
 
@@ -66,6 +73,8 @@ These changes remove avoidable work. They do not establish a Minecraft FPS impro
 ## Updates
 
 When enabled, PulseClick checks this repository at startup and every six hours. It downloads a newer stable release, verifies its SHA-256 digest and Windows executable format, and stages it locally. A brief helper applies the update after PulseClick exits. Updates do not restart the app or interrupt an active clicking session. A copy of the previous executable is kept beside the installed app.
+
+Per-user updates install automatically on exit. For an all-users installation, downloads remain automatic, but open **Settings > Install update** to approve replacement in Program Files. PulseClick does not open an administrator prompt during background checks or an ordinary exit. Pending updates remain available after reopening the app. The approved update step runs from the protected installation, independently verifies the published release, and writes the verified bytes into the installation folder.
 
 Network or installation failures are written to `%LOCALAPPDATA%\PulseClick\lifecycle.log`. They do not open error dialogs or take focus from another application.
 

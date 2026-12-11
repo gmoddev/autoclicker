@@ -11,6 +11,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub const REPOSITORY: &str = "gmoddev/autoclicker";
 pub const READY: u32 = WM_APP + 72;
 pub const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+pub fn VerifyPublishedUpdate(Image: &[u8], Version: &str) -> Result<(), String> {
+    if self::Version(Version).is_none() {
+        return Err("Invalid update version".into());
+    }
+    let Cancelled = AtomicBool::new(false);
+    let Bytes = GetHttps(
+        &format!("https://api.github.com/repos/{REPOSITORY}/releases/tags/{Version}"),
+        MAX_METADATA,
+        Duration::from_secs(15),
+        &Cancelled,
+    )?;
+    let Release =
+        ParseRelease(&Bytes, "0.0.0")?.ok_or("The published update could not be verified.")?;
+    if Release.Version != Version {
+        return Err(
+            "The published release changed. Open PulseClick and check for updates again.".into(),
+        );
+    }
+    VerifyImage(Image, &Release.Digest, Release.Size)
+}
 const MAX_METADATA: usize = 1024 * 1024;
 fn Wide(S: &str) -> Vec<u16> {
     S.encode_utf16().chain(Some(0)).collect()
@@ -534,6 +554,7 @@ mod Tests {
         )
         .unwrap();
         VerifyImage(&Image, &Release.Digest, Release.Size).unwrap();
+        VerifyPublishedUpdate(&Image, &Release.Version).unwrap();
         println!(
             "[PulseClick:ReleaseCheck] Verified {} ({} bytes) against GitHub's SHA-256 digest.",
             Release.Version, Release.Size
