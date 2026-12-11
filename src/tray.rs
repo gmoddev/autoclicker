@@ -1,9 +1,5 @@
 use crate::native::Wide;
-use std::{
-    mem::zeroed,
-    ptr::{null, null_mut},
-    sync::OnceLock,
-};
+use std::{mem::zeroed, ptr::null, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{Shell::*, WindowsAndMessaging::*},
@@ -33,7 +29,10 @@ impl Tray {
             Data.uID = 1;
             Data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             Data.uCallbackMessage = CALLBACK;
-            Data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            Data.hIcon = LoadIconW(
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                1usize as *const u16,
+            );
             let Text = Wide("PulseClick | Ready");
             Data.szTip[..Text.len()].copy_from_slice(&Text);
             let mut Icon = Self {

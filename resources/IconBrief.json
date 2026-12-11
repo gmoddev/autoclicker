@@ -1,0 +1,13 @@
+{
+  "method": "Built-in image generation",
+  "prompt": "Clean Windows app icon with an upright white mouse outline inside a blue circular pulse ring, a small heartbeat pulse in the upper-right ring, and a solid dark charcoal background. Simple, high-contrast shapes that remain legible at small sizes. No text, slogans, glow, or 3D effects.",
+  "sizes": [
+    16,
+    24,
+    32,
+    48,
+    64,
+    128,
+    256
+  ]
+}

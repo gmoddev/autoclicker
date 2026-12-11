@@ -7,6 +7,7 @@ mod lifecycle;
 mod native;
 #[cfg(test)]
 mod preview;
+mod safety;
 mod setup;
 mod timing;
 mod tray;
@@ -21,6 +22,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+static TEXT_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq)]
 struct RecordedClick {
@@ -40,6 +43,10 @@ struct Profile {
     Button: usize,
     Double: bool,
     Repeat: u64,
+    DurationSeconds: u64,
+    FocusEnabled: bool,
+    FocusExe: String,
+    FocusLabel: String,
     Fixed: bool,
     X: i32,
     Y: i32,
@@ -64,6 +71,10 @@ impl Default for Profile {
             Button: 0,
             Double: false,
             Repeat: 0,
+            DurationSeconds: 0,
+            FocusEnabled: false,
+            FocusExe: String::new(),
+            FocusLabel: String::new(),
             Fixed: false,
             X: 0,
             Y: 0,
@@ -88,6 +99,12 @@ impl Profile {
             .checked_add(self.Millis)
     }
     fn Validate(&self) -> Result<(), String> {
+        if self.DurationSeconds > 86400 || (self.DurationSeconds > 0 && self.Repeat > 0) {
+            return Err("Choose one stop condition, with a duration of at most 24 hours.".into());
+        }
+        if self.FocusEnabled && !std::path::Path::new(&self.FocusExe).is_absolute() {
+            return Err("Choose an application for focus monitoring.".into());
+        }
         if self.Name.trim().is_empty() || self.Name.len() > 120 {
             return Err("Profile name must be 1–120 bytes.".into());
         }
@@ -140,7 +157,7 @@ impl Profile {
 }
 
 fn Encode(Profiles: &[Profile], Selected: usize) -> String {
-    let mut Text = format!("PulseClick 1\nselected {Selected}\n");
+    let mut Text = format!("PulseClick 2\nselected {Selected}\n");
     for P in Profiles {
         let Name = P
             .Name
@@ -155,7 +172,7 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
             .collect::<Vec<_>>()
             .join(",");
         Text.push_str(&format!(
-            "profile {Name} {} {} {} {} {} {} {} {} {} {} {Keys} {} {} {} {} {} {} {}\n",
+            "profile {Name} {} {} {} {} {} {} {} {} {} {} {Keys} {} {} {} {} {} {} {} {} {} {} {}\n",
             P.Hours,
             P.Minutes,
             P.Seconds,
@@ -172,7 +189,11 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
             P.MaxCps,
             P.Ramp as u8,
             P.StartCps,
-            P.RampSeconds
+            P.RampSeconds,
+            P.DurationSeconds,
+            P.FocusEnabled as u8,
+            Hex(&P.FocusExe),
+            Hex(&P.FocusLabel)
         ));
         for C in &P.Recording {
             Text.push_str(&format!(
@@ -183,11 +204,31 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
     }
     Text
 }
+fn Hex(Text: &str) -> String {
+    if Text.is_empty() {
+        return "-".into();
+    }
+    Text.as_bytes().iter().map(|B| format!("{B:02x}")).collect()
+}
+fn Unhex(Text: &str) -> Option<String> {
+    if Text == "-" {
+        return Some(String::new());
+    }
+    let Bytes = (0..Text.len())
+        .step_by(2)
+        .map(|I| {
+            Text.get(I..I + 2)
+                .and_then(|S| u8::from_str_radix(S, 16).ok())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(Bytes).ok()
+}
 fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     let ParseError =
         || "The profile file is invalid. Your existing file has been left intact.".to_string();
     let mut Lines = Text.lines();
-    if Lines.next() != Some("PulseClick 1") {
+    let Version = Lines.next();
+    if !matches!(Version, Some("PulseClick 1" | "PulseClick 2")) {
         return Err(ParseError());
     }
     let Selected = Lines
@@ -198,7 +239,14 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     let mut Profiles: Vec<Profile> = vec![];
     for Line in Lines {
         let F: Vec<_> = Line.split_whitespace().collect();
-        if F.first() == Some(&"profile") && F.len() == 20 {
+        if F.first() == Some(&"profile")
+            && F.len()
+                == if Version == Some("PulseClick 2") {
+                    24
+                } else {
+                    20
+                }
+        {
             let NameBytes = (0..F[1].len())
                 .step_by(2)
                 .map(|I| {
@@ -238,6 +286,18 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
                 Ramp: B(17)?,
                 StartCps: D(18)?,
                 RampSeconds: D(19)?,
+                DurationSeconds: if F.len() == 24 { N(20)? } else { 0 },
+                FocusEnabled: F.len() == 24 && B(21)?,
+                FocusExe: if F.len() == 24 {
+                    Unhex(F[22]).ok_or_else(ParseError)?
+                } else {
+                    String::new()
+                },
+                FocusLabel: if F.len() == 24 {
+                    Unhex(F[23]).ok_or_else(ParseError)?
+                } else {
+                    String::new()
+                },
                 Recording: vec![],
             };
             P.Validate()?;
@@ -272,6 +332,14 @@ fn DataPath() -> PathBuf {
         .join("profiles.txt")
 }
 fn Save(Profiles: &[Profile], Selected: usize) -> Result<(), String> {
+    let Path = DataPath();
+    if fs::read_to_string(&Path).is_ok_and(|T| T.lines().next() == Some("PulseClick 1")) {
+        let Backup = Path.with_file_name("profiles-v1-backup.txt");
+        if !Backup.exists() {
+            fs::copy(&Path, Backup)
+                .map_err(|E| format!("Could not back up existing profiles: {E}"))?;
+        }
+    }
     WriteSettings(&DataPath(), &Encode(Profiles, Selected))
 }
 fn WriteSettings(Path: &std::path::Path, Text: &str) -> Result<(), String> {
@@ -324,29 +392,31 @@ struct ControlLayout {
 }
 impl ControlLayout {
     fn RectFor(&self, View: ViewMode) -> Option<(i32, i32, i32, i32)> {
-        if self.Id == ADVANCED_SUMMARY {
-            return if View == ViewMode::Simple {
-                Some((self.X, self.Y, self.W, self.H))
-            } else {
-                None
-            };
-        }
-        let (mut Y, mut H) = (self.Y, self.H);
         let Simple = View == ViewMode::Simple;
+        if self.Id == ADVANCED_SUMMARY {
+            return Simple.then_some((self.X, self.Y, self.W, self.H));
+        }
+        let mut Y = self.Y;
         if self.Id == VIEW {
-            Y = if Simple { 508 } else { 710 };
+            Y = if Simple { 490 } else { 752 };
         } else if self.Id == STATUS {
-            Y = if Simple { 458 } else { 660 };
+            Y = if Simple { 444 } else { 706 };
+        } else if self.Id == STATS {
+            Y = if Simple { 420 } else { 682 };
         } else if matches!(self.Id, START | STOP) {
-            Y = if Simple { 414 } else { 616 };
+            Y = if Simple { 378 } else { 640 };
         } else if self.X == 544 {
-            H = if Simple { 418 } else { 560 };
-        } else if Simple && self.X >= 564 && self.Y >= 454 {
-            return None;
-        } else if Simple && self.X < 540 && self.Y >= 358 {
+            return Some((self.X, 14, 1, if Simple { 394 } else { 616 }));
+        } else if Simple && self.X < 540 && self.Y >= 326 {
             return None;
         }
-        Some((self.X, Y, self.W, H))
+        if self.Id == REPEAT {
+            return None;
+        }
+        if Simple && self.X >= 564 && self.Y >= 432 {
+            return None;
+        }
+        Some((self.X, Y, self.W, self.H))
     }
 }
 
@@ -361,6 +431,18 @@ struct KeyEvent {
 static EVENTS: OnceLock<mpsc::Sender<KeyEvent>> = OnceLock::new();
 static PRESSED: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
 static EMERGENCY: OnceLock<Arc<Gate>> = OnceLock::new();
+static WAKE_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static INPUT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const INPUT_READY: u32 = 0x8000 + 96;
+fn NotifyInput() {
+    use std::sync::atomic::Ordering;
+    let Window = WAKE_WINDOW.load(Ordering::Acquire);
+    if Window != 0 && !INPUT_PENDING.swap(true, Ordering::AcqRel) {
+        unsafe {
+            PostMessageW(Window, INPUT_READY, 0, 0);
+        }
+    }
+}
 unsafe fn InputEvent(Key: u32, Down: bool, Position: POINT) {
     if let Some(Lock) = PRESSED.get() {
         if let Ok(mut Set) = Lock.lock() {
@@ -378,48 +460,11 @@ unsafe fn InputEvent(Key: u32, Down: bool, Position: POINT) {
                         Position,
                         At: Instant::now(),
                     });
+                    NotifyInput();
                 }
             }
         }
     }
-}
-unsafe extern "system" fn KeyboardHook(Code: i32, W: usize, L: isize) -> isize {
-    if Code >= 0 {
-        let K = &*(L as *const KBDLLHOOKSTRUCT);
-        if K.Flags & 0x10 == 0 {
-            if K.VkCode == 123 && (W == 0x100 || W == 0x104) {
-                if let Some(Gate) = EMERGENCY.get() {
-                    Gate.Cancel();
-                }
-            }
-            InputEvent(K.VkCode, W == 0x100 || W == 0x104, POINT::default());
-        }
-    }
-    CallNextHookEx(0, Code, W, L)
-}
-unsafe extern "system" fn MouseHook(Code: i32, W: usize, L: isize) -> isize {
-    if Code >= 0 {
-        let M = &*(L as *const MSLLHOOKSTRUCT);
-        if M.Flags & 1 == 0 {
-            let Key = match W {
-                0x201 | 0x202 => 1,
-                0x204 | 0x205 => 2,
-                0x207 | 0x208 => 4,
-                0x20b | 0x20c => {
-                    if M.MouseData >> 16 == 1 {
-                        5
-                    } else {
-                        6
-                    }
-                }
-                _ => 0,
-            };
-            if Key != 0 {
-                InputEvent(Key, matches!(W, 0x201 | 0x204 | 0x207 | 0x20b), M.Pt);
-            }
-        }
-    }
-    CallNextHookEx(0, Code, W, L)
 }
 fn IsModifier(Key: u32) -> bool {
     matches!(Key,16..=18|91|92|160..=165)
@@ -477,12 +522,12 @@ fn ActivationFor(
     E: &KeyEvent,
     Held: bool,
     Active: bool,
-    Playback: bool,
+    _Playback: bool,
     Armed: &mut bool,
 ) -> Activation {
     if !Matches(Keys, &E.Pressed) {
         *Armed = true;
-        if Held && Active && !Playback {
+        if Held && Active {
             return Activation::Stop;
         }
     } else if E.Down && *Armed && Keys.contains(&E.Key) {
@@ -501,12 +546,35 @@ fn ActivationFor(
 struct Gate {
     Epoch: Mutex<u64>,
     Wake: Condvar,
+    Event: isize,
 }
 impl Gate {
+    fn New(Epoch: u64) -> Self {
+        Self {
+            Epoch: Mutex::new(Epoch),
+            Wake: Condvar::new(),
+            Event: unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
+        }
+    }
+    fn Arm(&self, Epoch: u64) -> Result<bool, String> {
+        let E = self.Epoch.lock().unwrap_or_else(|P| P.into_inner());
+        if *E != Epoch {
+            return Ok(false);
+        }
+        if self.Event == 0 || unsafe { ResetEvent(self.Event) } == 0 {
+            return Err("The cancellation event could not be prepared.".into());
+        }
+        Ok(true)
+    }
     fn Cancel(&self) -> u64 {
         let mut E = self.Epoch.lock().unwrap_or_else(|P| P.into_inner());
         *E = E.wrapping_add(1);
         self.Wake.notify_all();
+        if self.Event != 0 {
+            unsafe {
+                SetEvent(self.Event);
+            }
+        }
         *E
     }
     fn Wait(&self, Epoch: u64, Delay: Duration) -> bool {
@@ -521,6 +589,15 @@ impl Gate {
         *self.Epoch.lock().unwrap_or_else(|P| P.into_inner()) == Epoch
     }
 }
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if self.Event != 0 {
+            unsafe {
+                CloseHandle(self.Event);
+            }
+        }
+    }
+}
 #[derive(Clone)]
 struct Job {
     Profile: Profile,
@@ -531,6 +608,7 @@ enum EngineEvent {
     Count(u64, u64),
     Rate(u64, u64, f64),
     Finished(u64),
+    DurationReached(u64),
     Failed(u64, String),
 }
 fn RandomUnit(State: &mut u64) -> f64 {
@@ -543,10 +621,36 @@ fn RunJob<F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>>(
     Job: &Job,
     Gate: &Gate,
     Tx: &mpsc::Sender<EngineEvent>,
+    Click: F,
+) {
+    RunJobControlled(Job, Gate, Tx, Click, safety::CanClick);
+}
+fn RunJobControlled<
+    F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>,
+    A: FnMut() -> bool,
+>(
+    Job: &Job,
+    Gate: &Gate,
+    Tx: &mpsc::Sender<EngineEvent>,
     mut Click: F,
+    mut Allows: A,
 ) {
     let P = &Job.Profile;
+    match Gate.Arm(Job.Epoch) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = Tx.send(EngineEvent::Finished(Job.Epoch));
+            NotifyInput();
+            return;
+        }
+        Err(E) => {
+            let _ = Tx.send(EngineEvent::Failed(Job.Epoch, E));
+            NotifyInput();
+            return;
+        }
+    }
     let Started = Instant::now();
+    let StopAt = (P.DurationSeconds > 0).then(|| Started + Duration::from_secs(P.DurationSeconds));
     let mut Count = 0u64;
     let mut Seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -565,21 +669,47 @@ fn RunJob<F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>>(
     let mut Emitted = 0u64;
     let mut RateWindow = Started;
     let mut RateClicks = 0u64;
+    let mut LastProgress = Started;
     'Run: loop {
-        if !Gate.Current(Job.Epoch) {
+        if !Gate.Current(Job.Epoch) || StopAt.is_some_and(|At| Instant::now() >= At) || !Allows() {
             break;
         }
         if Job.Playback {
             for C in &P.Recording {
-                if !Gate.Wait(Job.Epoch, Duration::from_millis(C.DelayMs)) {
-                    break 'Run;
+                Deadline = Instant::now() + Duration::from_millis(C.DelayMs);
+                if let Some(At) = StopAt {
+                    Deadline = Deadline.min(At);
                 }
-                if !Gate.Current(Job.Epoch) {
+                match Timer.WaitUntil(Gate, Job.Epoch, Deadline) {
+                    Ok(true) => {}
+                    Ok(false) => break 'Run,
+                    Err(E) => {
+                        Fail = Some(E);
+                        break 'Run;
+                    }
+                }
+                if !Gate.Current(Job.Epoch)
+                    || StopAt.is_some_and(|At| Instant::now() >= At)
+                    || !Allows()
+                {
                     break 'Run;
                 }
                 if let Err(Error) = Click(C.Button, Some((C.X, C.Y))) {
                     Fail = Some(Error);
                     break 'Run;
+                }
+                Emitted = Emitted.saturating_add(1);
+                RateClicks += 1;
+                let Elapsed = RateWindow.elapsed().as_secs_f64();
+                if Elapsed >= 0.5 {
+                    let _ = Tx.send(EngineEvent::Rate(
+                        Job.Epoch,
+                        Emitted,
+                        RateClicks as f64 / Elapsed,
+                    ));
+                    RateWindow = Instant::now();
+                    RateClicks = 0;
+                    NotifyInput();
                 }
             }
         } else {
@@ -595,6 +725,9 @@ fn RunJob<F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>>(
                         RandomUnit(&mut Seed),
                     ),
                 );
+                if let Some(At) = StopAt {
+                    Deadline = Deadline.min(At);
+                }
                 match Timer.WaitUntil(Gate, Job.Epoch, Deadline) {
                     Ok(true) => {}
                     Ok(false) => break 'Run,
@@ -605,7 +738,10 @@ fn RunJob<F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>>(
                 }
                 // Never hold a cancellation lock during SendInput: Windows may be
                 // waiting on a global hook. One final complete down/up pair may race stop.
-                if !Gate.Current(Job.Epoch) {
+                if !Gate.Current(Job.Epoch)
+                    || StopAt.is_some_and(|At| Instant::now() >= At)
+                    || !Allows()
+                {
                     break 'Run;
                 }
                 if let Err(Error) = Click(P.Button, if P.Fixed { Some((P.X, P.Y)) } else { None }) {
@@ -627,16 +763,31 @@ fn RunJob<F: FnMut(usize, Option<(i32, i32)>) -> Result<(), String>>(
             }
         }
         Count = Count.saturating_add(1);
-        let _ = Tx.send(EngineEvent::Count(Job.Epoch, Count));
+        if LastProgress.elapsed() >= Duration::from_millis(250) {
+            let _ = Tx.send(EngineEvent::Count(Job.Epoch, Count));
+            NotifyInput();
+            LastProgress = Instant::now();
+        }
         if P.Repeat > 0 && Count >= P.Repeat {
             break;
         }
     }
+    let _ = Tx.send(EngineEvent::Count(Job.Epoch, Count));
+    if Emitted > 0 {
+        let _ = Tx.send(EngineEvent::Rate(
+            Job.Epoch,
+            Emitted,
+            Emitted as f64 / Started.elapsed().as_secs_f64().max(0.001),
+        ));
+    }
     if let Some(Error) = Fail {
         let _ = Tx.send(EngineEvent::Failed(Job.Epoch, Error));
+    } else if StopAt.is_some_and(|At| Instant::now() >= At) && Gate.Current(Job.Epoch) {
+        let _ = Tx.send(EngineEvent::DurationReached(Job.Epoch));
     } else {
         let _ = Tx.send(EngineEvent::Finished(Job.Epoch));
     }
+    NotifyInput();
 }
 
 const HOUR: i32 = 101;
@@ -675,8 +826,20 @@ const VIEW: i32 = 133;
 const ADVANCED_SUMMARY: i32 = 134;
 const VIEW_HELP: i32 = 135;
 const SETTINGS: i32 = 136;
+const DURATION: i32 = 137;
+const FOCUS: i32 = 138;
+const APPLICATION: i32 = 139;
+const REFRESH: i32 = 140;
+const EFFECTIVE: i32 = 141;
+const STATS: i32 = 142;
+const STOP_KIND: i32 = 143;
 
 struct App {
+    PendingPlayback: bool,
+    SafetyRevision: u64,
+    IgnoreInputsBefore: Instant,
+    InputAvailable: bool,
+    FocusChoices: Vec<(String, String)>,
     Preferences: lifecycle::Preferences,
     Tray: Option<tray::Tray>,
     Updates: Option<updates::Client>,
@@ -791,6 +954,8 @@ impl App {
         String::from_utf16_lossy(&B[..N.max(0) as usize])
     }
     unsafe fn Set(&self, Id: i32, Text: &str) {
+        #[cfg(test)]
+        TEXT_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SetWindowTextW(GetDlgItem(self.Window, Id), Wide(Text).as_ptr());
     }
     unsafe fn Checked(&self, Id: i32) -> bool {
@@ -809,22 +974,19 @@ impl App {
         self.Set(STATUS, Text);
     }
     unsafe fn Build(&self) {
-        let Title = self.Control("STATIC", "PulseClick", 0, 20, 14, 450, 32, 0);
-        SendMessageW(Title, 0x30, self.Heading as usize, 1);
-        self.Label("Precise clicks. Your controls. Your pace.", 20, 50, 504);
-        self.Button("Settings", SETTINGS, 564, 20, 250);
-        self.Label("Click interval", 20, 82, 330);
+        self.Label("Click interval", 20, 14, 504);
         for (Text, Id, X) in [
             ("Hours", HOUR, 20),
             ("Minutes", MINUTE, 150),
             ("Seconds", SECOND, 280),
             ("Milliseconds", MILLI, 410),
         ] {
-            self.Label(Text, X, 108, 114);
-            self.Edit("0", Id, X, 132, 114);
+            self.Label(Text, X, 40, 114);
+            self.Edit("0", Id, X, 64, 114);
         }
-        self.Label("Click behavior", 20, 174, 504);
-        self.Label("Mouse button", 20, 200, 160);
+        self.Label("Click behavior", 20, 106, 504);
+        self.Label("Mouse button", 20, 132, 245);
+        self.Label("Click type", 279, 132, 245);
         self.Combo(
             &[
                 "Left / Mouse 1",
@@ -835,74 +997,140 @@ impl App {
             ],
             BUTTON,
             20,
-            224,
+            156,
             245,
         );
-        self.Label("Click type", 279, 200, 160);
-        self.Combo(&["Single click", "Double click"], KIND, 279, 224, 245);
-        self.Check("Stop after", REPEAT, 20, 488, 155);
-        self.Edit("1", TIMES, 190, 484, 84);
-        self.Label("click cycles", 288, 490, 160);
-        self.Check("Fixed position", FIXED, 20, 448, 155);
-        self.Label("X", 190, 448, 18);
-        self.Edit("0", POSX, 212, 444, 74);
-        self.Label("Y", 300, 448, 18);
-        self.Edit("0", POSY, 322, 444, 74);
-        self.Button("Pick position", PICK, 410, 442, 114);
-        self.Label("Activation", 20, 264, 504);
-        self.Button("Mouse 3 (middle)", BIND, 20, 292, 300);
-        self.Combo(&["Toggle on / off", "Only while held"], MODE, 334, 294, 190);
+        self.Combo(&["Single click", "Double click"], KIND, 279, 156, 245);
+        self.Label("Activation", 20, 196, 504);
+        self.Button("Mouse 3 (middle)", BIND, 20, 224, 300);
+        self.Combo(&["Toggle on / off", "Only while held"], MODE, 334, 226, 190);
         self.Label(
             "Click the hotkey to change it. Keyboard + mouse supported.",
             20,
-            332,
+            264,
             504,
         );
-        self.Check("Random CPS", RANDOM, 20, 362, 155);
-        self.Label("Min", 190, 366, 40);
-        self.Edit("8", MINCPS, 228, 358, 100);
-        self.Label("Max", 354, 366, 40);
-        self.Edit("12", MAXCPS, 398, 358, 100);
-        self.Check("Ramp up", RAMP, 20, 402, 155);
-        self.Label("Start CPS", 190, 406, 80);
-        self.Edit("2", STARTCPS, 270, 398, 74);
-        self.Label("Seconds", 368, 406, 70);
-        self.Edit("3", RAMPSEC, 442, 398, 70);
-        self.Label(
-            "CPS counts individual clicks in both click modes.",
+        self.Control("STATIC", "", EFFECTIVE, 20, 290, 504, 26, 0);
+        self.Control("STATIC", "", ADVANCED_SUMMARY, 20, 326, 504, 44, 0);
+        self.Check("Random CPS", RANDOM, 20, 330, 155);
+        self.Label("Min", 190, 334, 40);
+        self.Edit("8", MINCPS, 228, 326, 100);
+        self.Label("Max", 354, 334, 40);
+        self.Edit("12", MAXCPS, 398, 326, 100);
+        self.Check("Ramp up", RAMP, 20, 370, 155);
+        self.Label("Start CPS", 190, 374, 80);
+        self.Edit("2", STARTCPS, 270, 366, 74);
+        self.Label("Seconds", 368, 374, 70);
+        self.Edit("3", RAMPSEC, 442, 366, 70);
+        self.Check("Fixed position", FIXED, 20, 412, 155);
+        self.Label("X", 190, 414, 18);
+        self.Edit("0", POSX, 212, 408, 74);
+        self.Label("Y", 300, 414, 18);
+        self.Edit("0", POSY, 322, 408, 74);
+        self.Button("Pick position", PICK, 410, 406, 114);
+        self.Label("Stop condition", 20, 452, 160);
+        self.Combo(
+            &["Until stopped", "After click cycles", "After duration"],
+            STOP_KIND,
             20,
-            576,
+            478,
+            230,
+        );
+        self.Edit("1", TIMES, 264, 478, 68);
+        self.Label("cycles", 340, 482, 54);
+        self.Edit("60", DURATION, 402, 478, 64);
+        self.Label("sec", 474, 482, 50);
+        self.Check("Stop after", REPEAT, 20, 478, 1);
+        self.Check(
+            "Stop when selected application loses focus",
+            FOCUS,
+            20,
+            518,
             504,
         );
-        self.Button("Start", START, 20, 616, 245);
-        self.Button("Stop  /  F12", STOP, 279, 616, 245);
-        self.Button("Record clicks", RECORD, 20, 530, 160);
-        self.Button("Play recording", PLAY, 194, 530, 160);
-        self.Control("STATIC", "No recording yet", RECINFO, 370, 534, 154, 28, 0);
-        self.Control("STATIC", "", 0, 544, 82, 1, 560, 0x11);
-        self.Label("Profiles", 564, 82, 250);
-        self.Control("LISTBOX", "", LIST, 564, 108, 250, 130, 1 | 0x200000);
-        self.Label("Profile name", 564, 256, 250);
-        self.Edit("Default", NAME, 564, 280, 250);
-        self.Button("Save profile", SAVE, 564, 322, 250);
-        self.Button("New", NEW, 564, 364, 118);
-        self.Button("Duplicate", COPY, 696, 364, 118);
-        self.Button("Delete profile", DELETE, 564, 406, 250);
-        self.Label("Profiles include all settings.", 564, 454, 250);
-        self.Label("F12 always stops activity.", 564, 478, 250);
+        self.Combo(&[], APPLICATION, 20, 548, 376);
+        self.Button("Refresh", REFRESH, 410, 546, 114);
+        self.Button("Record clicks", RECORD, 20, 592, 160);
+        self.Button("Play recording", PLAY, 194, 592, 160);
+        self.Control("STATIC", "No recording yet", RECINFO, 370, 596, 154, 28, 0);
+        self.Button("Start clicking", START, 20, 640, 245);
+        self.Button("Stop / F12", STOP, 279, 640, 245);
         self.Control(
             "STATIC",
-            "Ready. Mouse 3 toggles clicking. F12 stops.",
-            STATUS,
+            "0 clicks | 0.0 measured CPS",
+            STATS,
             20,
-            660,
+            682,
             794,
-            40,
+            22,
             0,
         );
-        let Summary = self.Control("STATIC", "", ADVANCED_SUMMARY, 20, 360, 504, 48, 0);
-        SendMessageW(Summary, 0x30, self.Small as usize, 1);
-        self.Button("Show advanced", VIEW, 20, 710, 794);
+        self.Control("STATIC", "", STATUS, 20, 706, 794, 40, 0);
+        self.Control("STATIC", "", 0, 544, 14, 1, 616, 0x11);
+        self.Label("Active profile", 564, 14, 250);
+        self.Control("LISTBOX", "", LIST, 564, 40, 250, 130, 1 | 0x200000);
+        self.Label("Profile name", 564, 190, 250);
+        self.Edit("Default", NAME, 564, 214, 250);
+        self.Button("Save profile", SAVE, 564, 256, 250);
+        self.Button("New", NEW, 564, 298, 118);
+        self.Button("Duplicate", COPY, 696, 298, 118);
+        self.Button("Delete profile", DELETE, 564, 340, 250);
+        self.Button("Settings", SETTINGS, 564, 382, 250);
+        self.Label("Profiles include all settings.", 564, 432, 250);
+        self.Label("F12 always stops activity.", 564, 460, 250);
+        self.Label("Lock and sleep always stop.", 564, 488, 250);
+        self.Button("Show advanced", VIEW, 20, 752, 794);
+    }
+    unsafe fn FillApplications(&self) {
+        let Control = GetDlgItem(self.Window, APPLICATION);
+        SendMessageW(Control, 0x14b, 0, 0);
+        for (Label, _) in &self.FocusChoices {
+            SendMessageW(Control, 0x143, 0, Wide(Label).as_ptr() as isize);
+        }
+        self.Select(APPLICATION, 0);
+    }
+    unsafe fn Ready(&self) {
+        self.Status(&format!(
+            "Ready. {} {}. F12 stops.",
+            BindingName(&self.Keys),
+            if self.Selection(MODE) == 1 {
+                "clicks while held"
+            } else {
+                "toggles clicking"
+            }
+        ));
+    }
+    unsafe fn UpdateRate(&self) {
+        let Rate = if self.Checked(RANDOM) {
+            let Min = self.Get(MINCPS).parse::<f64>().unwrap_or(0.0);
+            let Max = self.Get(MAXCPS).parse::<f64>().unwrap_or(0.0);
+            if self.Selection(KIND) == 1 {
+                format!(
+                    "{Min}-{Max} clicks/s | {:.1}-{:.1} pairs/s",
+                    Min / 2.0,
+                    Max / 2.0
+                )
+            } else {
+                format!("{Min}-{Max} clicks/s")
+            }
+        } else {
+            let Ms = [
+                (HOUR, 3600000.0),
+                (MINUTE, 60000.0),
+                (SECOND, 1000.0),
+                (MILLI, 1.0),
+            ]
+            .iter()
+            .map(|(Id, Scale)| self.Get(*Id).parse::<f64>().unwrap_or(0.0) * Scale)
+            .sum::<f64>();
+            let Cps = if Ms > 0.0 { 1000.0 / Ms } else { 0.0 };
+            if self.Selection(KIND) == 1 {
+                format!("{Cps:.1} clicks/s | {:.1} double-click pairs/s", Cps / 2.0)
+            } else {
+                format!("{Cps:.1} clicks/s")
+            }
+        };
+        self.Set(EFFECTIVE, &Rate);
     }
     unsafe fn ApplyView(&mut self, View: ViewMode) {
         // Presentation only: keep every control, draft value, profile and worker job intact.
@@ -940,7 +1168,7 @@ impl App {
             0,
             0,
             850,
-            if View == ViewMode::Simple { 594 } else { 796 },
+            if View == ViewMode::Simple { 574 } else { 836 },
             0x16,
         );
         InvalidateRect(self.Window, std::ptr::null(), 1);
@@ -962,11 +1190,17 @@ impl App {
                 self.Get(RAMPSEC)
             ));
         }
-        if self.Checked(REPEAT) {
+        if self.Selection(STOP_KIND) == 1 {
             Active.push(format!("stop after {} cycles", self.Get(TIMES)));
         }
         if self.Checked(FIXED) {
             Active.push(format!("fixed ({}, {})", self.Get(POSX), self.Get(POSY)));
+        }
+        if self.Selection(STOP_KIND) == 2 {
+            Active.push(format!("stop after {} seconds", self.Get(DURATION)));
+        }
+        if self.Checked(FOCUS) {
+            Active.push("stop on focus loss".into());
         }
         if !self.Recorded.is_empty() {
             Active.push(format!("{} recorded clicks saved", self.Recorded.len()));
@@ -1000,7 +1234,27 @@ impl App {
             Millis: U(MILLI)?,
             Button: self.Selection(BUTTON),
             Double: self.Selection(KIND) == 1,
-            Repeat: if self.Checked(REPEAT) {
+            DurationSeconds: if self.Selection(STOP_KIND) == 2 {
+                let N = U(DURATION)?;
+                if N == 0 {
+                    return Err("Duration must be at least 1 second.".into());
+                }
+                N
+            } else {
+                0
+            },
+            FocusEnabled: self.Checked(FOCUS),
+            FocusExe: self
+                .FocusChoices
+                .get(self.Selection(APPLICATION))
+                .map(|(_, P)| P.clone())
+                .unwrap_or_default(),
+            FocusLabel: self
+                .FocusChoices
+                .get(self.Selection(APPLICATION))
+                .map(|(L, _)| L.clone())
+                .unwrap_or_default(),
+            Repeat: if self.Selection(STOP_KIND) == 1 {
                 let N = U(TIMES)?;
                 if N == 0 {
                     return Err("Repeat count must be at least 1.".into());
@@ -1034,7 +1288,26 @@ impl App {
         Ok(P)
     }
     unsafe fn LoadProfile(&mut self) {
+        self.PendingPlayback = false;
         let P = self.Profiles[self.Selected].clone();
+        self.FocusChoices = if P.FocusExe.is_empty() {
+            vec![]
+        } else {
+            vec![(P.FocusLabel.clone(), P.FocusExe.clone())]
+        };
+        self.FillApplications();
+        self.SetCheck(FOCUS, P.FocusEnabled);
+        self.Set(DURATION, &P.DurationSeconds.max(1).to_string());
+        self.Select(
+            STOP_KIND,
+            if P.DurationSeconds > 0 {
+                2
+            } else if P.Repeat > 0 {
+                1
+            } else {
+                0
+            },
+        );
         self.Keys = P.Keys.clone();
         self.Recorded = P.Recording.clone();
         for (Id, Value) in [
@@ -1069,8 +1342,13 @@ impl App {
         self.UpdateEnabled();
         self.UpdateAdvancedSummary();
         self.Armed = false;
+        self.Ready();
     }
     unsafe fn UpdateEnabled(&self) {
+        let Editable = !self.Active && self.Recording.is_none();
+        for Id in [DURATION, FOCUS, APPLICATION, REFRESH, STOP_KIND] {
+            EnableWindow(GetDlgItem(self.Window, Id), Editable as i32);
+        }
         for Id in HOUR..=RAMPSEC {
             EnableWindow(
                 GetDlgItem(self.Window, Id),
@@ -1078,13 +1356,26 @@ impl App {
             );
         }
         if !self.Active && self.Recording.is_none() {
+            for Id in [HOUR, MINUTE, SECOND, MILLI] {
+                EnableWindow(GetDlgItem(self.Window, Id), (!self.Checked(RANDOM)) as i32);
+            }
+            EnableWindow(
+                GetDlgItem(self.Window, DURATION),
+                (self.Selection(STOP_KIND) == 2) as i32,
+            );
+            for Id in [APPLICATION, REFRESH] {
+                EnableWindow(GetDlgItem(self.Window, Id), self.Checked(FOCUS) as i32);
+            }
             for Id in [MINCPS, MAXCPS] {
                 EnableWindow(GetDlgItem(self.Window, Id), self.Checked(RANDOM) as i32);
             }
             for Id in [STARTCPS, RAMPSEC] {
                 EnableWindow(GetDlgItem(self.Window, Id), self.Checked(RAMP) as i32);
             }
-            EnableWindow(GetDlgItem(self.Window, TIMES), self.Checked(REPEAT) as i32);
+            EnableWindow(
+                GetDlgItem(self.Window, TIMES),
+                (self.Selection(STOP_KIND) == 1) as i32,
+            );
             for Id in [POSX, POSY] {
                 EnableWindow(GetDlgItem(self.Window, Id), self.Checked(FIXED) as i32);
             }
@@ -1096,12 +1387,30 @@ impl App {
             );
         }
         EnableWindow(GetDlgItem(self.Window, RECORD), (!self.Active) as i32);
+        self.Set(
+            START,
+            &if self.Selection(MODE) == 1 {
+                format!("Hold {}", BindingName(&self.Keys))
+            } else {
+                "Start clicking".into()
+            },
+        );
+        EnableWindow(
+            GetDlgItem(self.Window, START),
+            (Editable && self.InputAvailable && self.Selection(MODE) == 0) as i32,
+        );
+        self.UpdateRate();
     }
     unsafe fn RefreshList(&self) {
         let L = GetDlgItem(self.Window, LIST);
         SendMessageW(L, 0x184, 0, 0);
-        for P in &self.Profiles {
-            SendMessageW(L, 0x180, 0, Wide(&P.Name).as_ptr() as isize);
+        for (I, P) in self.Profiles.iter().enumerate() {
+            let Text = if I == self.Selected {
+                format!("{} (active)", P.Name)
+            } else {
+                P.Name.clone()
+            };
+            SendMessageW(L, 0x180, 0, Wide(&Text).as_ptr() as isize);
         }
         SendMessageW(L, 0x186, self.Selected, 0);
     }
@@ -1138,6 +1447,8 @@ impl App {
         }
     }
     unsafe fn Stop(&mut self, Message: &str) {
+        self.PendingPlayback = false;
+        safety::ClearTarget();
         self.Epoch = self.Gate.Cancel();
         self.Active = false;
         self.Playback = false;
@@ -1153,6 +1464,10 @@ impl App {
         self.Status(Message);
     }
     unsafe fn Start(&mut self, Playback: bool) {
+        if !self.InputAvailable || safety::Blocked() {
+            self.Status("Input or Windows session monitoring is unavailable. Clicking is stopped.");
+            return;
+        }
         if self.Active
             || self.Binding.is_some()
             || self.Picking.is_some()
@@ -1162,14 +1477,26 @@ impl App {
         }
         match self.ReadProfile() {
             Ok(P) => {
+                self.Epoch = self.Gate.Cancel();
+                if P.FocusEnabled {
+                    match safety::MatchForeground(&P.FocusExe) {
+                        Ok(Target) => safety::SetTarget(Some(Target)),
+                        Err(E) => {
+                            self.Status(&E);
+                            return;
+                        }
+                    }
+                } else {
+                    safety::ClearTarget();
+                }
                 if Playback && P.Recording.is_empty() {
                     self.Status("Record some mouse clicks before playing back.");
                     return;
                 }
-                self.Epoch = self.Gate.Cancel();
                 self.Count = 0;
                 self.Emitted = 0;
                 self.MeasuredCps = 0.0;
+                self.Set(STATS, "0 clicks | 0.0 measured CPS");
                 self.Active = true;
                 self.Playback = Playback;
                 if self
@@ -1231,6 +1558,35 @@ impl App {
                 }
             }
             STOP => self.Stop("Stopped."),
+            REFRESH => {
+                let Existing = self.FocusChoices.get(self.Selection(APPLICATION)).cloned();
+                self.FocusChoices = safety::Applications();
+                if let Some(E) = &Existing {
+                    if !self
+                        .FocusChoices
+                        .iter()
+                        .any(|(_, P)| P.eq_ignore_ascii_case(&E.1))
+                    {
+                        self.FocusChoices.insert(0, E.clone());
+                    }
+                }
+                self.FillApplications();
+                if let Some((_, Exe)) = Existing {
+                    if let Some(I) = self
+                        .FocusChoices
+                        .iter()
+                        .position(|(_, P)| P.eq_ignore_ascii_case(&Exe))
+                    {
+                        self.Select(APPLICATION, I);
+                    }
+                }
+            }
+            MODE | KIND | STOP_KIND if Notification == 1 => {
+                self.UpdateEnabled();
+                if !self.Active {
+                    self.Ready();
+                }
+            }
             BIND => {
                 self.Stop("Waiting for a key or mouse button. Modifier chords are supported; F12 cancels.");
                 self.Binding = Some(Instant::now() + Duration::from_millis(300));
@@ -1255,7 +1611,14 @@ impl App {
                     self.UpdateRecording();
                 }
             }
-            PLAY => self.Start(true),
+            PLAY => {
+                if self.Checked(FOCUS) {
+                    self.PendingPlayback = true;
+                    self.Status("Switch to the selected application, then use your hotkey to play the recording.");
+                } else {
+                    self.Start(true);
+                }
+            }
             SAVE => {
                 if self.Store() {
                     self.Persist();
@@ -1323,11 +1686,22 @@ impl App {
                     }
                 }
             }
-            RANDOM | RAMP | REPEAT | FIXED => self.UpdateEnabled(),
+            RANDOM | RAMP | REPEAT | FIXED | FOCUS => self.UpdateEnabled(),
+            HOUR | MINUTE | SECOND | MILLI | MINCPS | MAXCPS if Notification == 0x300 => {
+                self.UpdateRate()
+            }
             _ => {}
         }
     }
     unsafe fn Tick(&mut self) {
+        INPUT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        let Revision = safety::Revision();
+        if Revision != self.SafetyRevision {
+            self.SafetyRevision = Revision;
+            self.IgnoreInputsBefore = Instant::now();
+            self.Stop(safety::Message());
+            self.Armed = false;
+        }
         if let Some(Icon) = self.Tray.as_mut() {
             Icon.Status(if self.Recording.is_some() {
                 "Recording"
@@ -1356,6 +1730,9 @@ impl App {
             }
         }
         while let Ok(E) = self.Input.try_recv() {
+            if E.At < self.IgnoreInputsBefore {
+                continue;
+            }
             if E.Key == 123 && E.Down {
                 self.Stop("Stopped with F12.");
                 self.Armed = false;
@@ -1391,6 +1768,7 @@ impl App {
                     self.Binding = None;
                     self.Armed = false;
                     self.Set(BIND, &BindingName(&self.Keys));
+                    self.UpdateEnabled();
                     self.Status("Hotkey set. Save the profile to keep it.");
                 }
                 continue;
@@ -1446,7 +1824,11 @@ impl App {
                 self.Playback,
                 &mut self.Armed,
             ) {
-                Activation::Start => self.Start(false),
+                Activation::Start => {
+                    let Playback = self.PendingPlayback;
+                    self.PendingPlayback = false;
+                    self.Start(Playback);
+                }
                 Activation::Stop => self.Stop(if self.Selection(MODE) == 1 {
                     "Hotkey released. Clicking stopped."
                 } else {
@@ -1479,27 +1861,25 @@ impl App {
                 }
                 EngineEvent::Finished(Epoch) if Epoch == self.Epoch => {
                     self.Active = false;
+                    safety::ClearTarget();
                     self.UpdateEnabled();
                     self.Status(&format!("Completed {} cycles.", self.Count));
+                }
+                EngineEvent::DurationReached(Epoch) if Epoch == self.Epoch => {
+                    self.Stop("Duration limit reached. Clicking stopped.")
                 }
                 EngineEvent::Failed(Epoch, E) if Epoch == self.Epoch => self.Stop(&E),
                 _ => {}
             }
         }
-        if UpdatedCount && self.Active {
-            if !self.Playback && self.Emitted > 0 {
-                self.Status(&format!(
-                    "Clicking at {:.1} emitted CPS. {} clicks. F12 stops.",
-                    self.MeasuredCps, self.Emitted
-                ));
-            } else {
-                self.Status(&format!(
-                    "{}. {} {}. F12 stops.",
-                    if self.Playback { "Playing" } else { "Clicking" },
-                    self.Count,
-                    if self.Playback { "loops" } else { "cycles" }
-                ));
-            }
+        if UpdatedCount && IsWindowVisible(self.Window) != 0 {
+            self.Set(
+                STATS,
+                &format!(
+                    "{} clicks | {:.1} measured CPS | {} cycles",
+                    self.Emitted, self.MeasuredCps, self.Count
+                ),
+            );
         }
     }
     unsafe fn StartUpdates(&mut self) {
@@ -1562,6 +1942,26 @@ impl App {
 static mut APP: *mut App = std::ptr::null_mut();
 unsafe extern "system" fn WindowProc(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
     match Message {
+        INPUT_READY => {
+            if !APP.is_null() {
+                (*APP).Tick();
+            }
+            0
+        }
+        0x18 if W != 0 => {
+            if !APP.is_null() {
+                (*APP).Set(
+                    STATS,
+                    &format!(
+                        "{} clicks | {:.1} measured CPS | {} cycles",
+                        (*APP).Emitted,
+                        (*APP).MeasuredCps,
+                        (*APP).Count
+                    ),
+                );
+            }
+            DefWindowProcW(Window, Message, W, L)
+        }
         M if M == lifecycle::PREFERENCES_CHANGED => {
             if !APP.is_null() {
                 (*APP).Preferences = lifecycle::Preferences::Load();
@@ -1774,11 +2174,9 @@ unsafe fn MainWindow() {
     let _ = PRESSED.set(Mutex::new(BTreeSet::new()));
     let (JobTx, JobRx) = mpsc::channel::<Job>();
     let (EngineTx, EngineRx) = mpsc::channel();
-    let Gate = Arc::new(Gate {
-        Epoch: Mutex::new(0),
-        Wake: Condvar::new(),
-    });
+    let Gate = Arc::new(Gate::New(0));
     let _ = EMERGENCY.set(Gate.clone());
+    safety::Initialize(Gate.clone());
     let WorkerGate = Gate.clone();
     let Worker = thread::spawn(move || {
         while let Ok(Job) = JobRx.recv() {
@@ -1797,7 +2195,7 @@ unsafe fn MainWindow() {
         ClsExtra: 0,
         WndExtra: 0,
         Instance,
-        Icon: LoadIconW(0, 32512usize as *const u16),
+        Icon: LoadIconW(Instance, 1usize as *const u16),
         Cursor: LoadCursorW(0, 32512usize as *const u16),
         Background: Brush,
         Menu: std::ptr::null(),
@@ -1884,6 +2282,11 @@ unsafe fn MainWindow() {
         Wide("Segoe UI").as_ptr(),
     );
     let mut State = Box::new(App {
+        PendingPlayback: false,
+        SafetyRevision: safety::Revision(),
+        IgnoreInputsBefore: Instant::now(),
+        InputAvailable: false,
+        FocusChoices: vec![],
         Preferences: lifecycle::Preferences::Load(),
         Tray: None,
         Updates: None,
@@ -1927,6 +2330,7 @@ unsafe fn MainWindow() {
     State.LoadProfile();
     State.ApplyView(State.View);
     APP = &mut *State;
+    WAKE_WINDOW.store(Window, std::sync::atomic::Ordering::Release);
     if !MutedShow {
         match tray::Tray::New(Window) {
             Ok(Icon) => State.Tray = Some(Icon),
@@ -1938,6 +2342,8 @@ unsafe fn MainWindow() {
     } else {
         hooks::HookWorker::Start().map(Some)
     };
+    State.InputAvailable = !MutedShow && HookResult.is_ok();
+    State.UpdateEnabled();
     if MutedShow {
         State.Status("Layout preview. Global hotkeys are disabled.");
     } else if let Err(E) = &HookResult {
@@ -1945,7 +2351,7 @@ unsafe fn MainWindow() {
     } else if let Some(E) = LoadError {
         State.Status(&E);
     }
-    if SetTimer(Window, 1, 10, std::ptr::null()) == 0 {
+    if SetTimer(Window, 1, 250, std::ptr::null()) == 0 {
         State.Status("The input timer could not start. Close and reopen PulseClick.");
         EnableWindow(GetDlgItem(Window, START), 0);
     }
@@ -1975,6 +2381,7 @@ unsafe fn MainWindow() {
         }
     }
     KillTimer(Window, 1);
+    WAKE_WINDOW.store(0, std::sync::atomic::Ordering::Release);
     State.Gate.Cancel();
     APP = std::ptr::null_mut();
     drop(State.Jobs);
@@ -2008,6 +2415,10 @@ mod tests {
         P.Held = true;
         P.Random = true;
         P.Ramp = true;
+        P.DurationSeconds = 60;
+        P.FocusEnabled = true;
+        P.FocusExe = "C:\\Games\\Minecraft\\javaw.exe".into();
+        P.FocusLabel = "Minecraft 1.8.9".into();
         P.Recording.push(RecordedClick {
             DelayMs: 234,
             X: -1920,
@@ -2023,6 +2434,104 @@ mod tests {
         let mut P = Profile::default();
         P.MaxCps = f64::NAN;
         assert!(Decode(&Encode(&[P], 0)).is_err());
+    }
+    #[test]
+    fn ExistingProfilesMigrateWithoutChangingTheirSettings() {
+        let Original = Profile::default();
+        let Encoded = Encode(&[Original.clone()], 0);
+        let Legacy = Encoded
+            .lines()
+            .map(|L| {
+                if L == "PulseClick 2" {
+                    "PulseClick 1".into()
+                } else if L.starts_with("profile ") {
+                    L.split_whitespace().take(20).collect::<Vec<_>>().join(" ")
+                } else {
+                    L.into()
+                }
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert_eq!(Decode(&Legacy).unwrap(), (vec![Original], 0));
+    }
+    #[test]
+    fn DurationInterruptsLongClickAndPlaybackWaits() {
+        for Playback in [false, true] {
+            let P = Profile {
+                Hours: 1,
+                DurationSeconds: 1,
+                Recording: vec![RecordedClick {
+                    DelayMs: 60000,
+                    X: 0,
+                    Y: 0,
+                    Button: 0,
+                }],
+                ..Profile::default()
+            };
+            let Gate = Gate::New(0);
+            let (Tx, Rx) = mpsc::channel();
+            let Started = Instant::now();
+            RunJob(
+                &Job {
+                    Profile: P,
+                    Playback,
+                    Epoch: 0,
+                },
+                &Gate,
+                &Tx,
+                |_, _| panic!("A duration-capped wait must not click"),
+            );
+            assert!(Started.elapsed() >= Duration::from_millis(950));
+            assert!(Started.elapsed() < Duration::from_secs(3));
+            assert!(Rx
+                .try_iter()
+                .any(|E| matches!(E, EngineEvent::DurationReached(0))));
+        }
+    }
+    #[test]
+    fn FocusPolicyIsCheckedAfterWaitingAndBeforeInput() {
+        for Playback in [false, true] {
+            let P = Profile {
+                Millis: 5,
+                Repeat: 10,
+                Recording: vec![RecordedClick {
+                    DelayMs: 5,
+                    X: 0,
+                    Y: 0,
+                    Button: 0,
+                }],
+                ..Profile::default()
+            };
+            let Gate = Gate::New(0);
+            let (Tx, _) = mpsc::channel();
+            let Clicks = std::cell::Cell::new(0);
+            RunJobControlled(
+                &Job {
+                    Profile: P,
+                    Playback,
+                    Epoch: 0,
+                },
+                &Gate,
+                &Tx,
+                |_, _| {
+                    Clicks.set(Clicks.get() + 1);
+                    Ok(())
+                },
+                || Clicks.get() < 1,
+            );
+            assert_eq!(Clicks.get(), 1);
+            RunJobControlled(
+                &Job {
+                    Profile: Profile::default(),
+                    Playback: false,
+                    Epoch: 0,
+                },
+                &Gate,
+                &Tx,
+                |_, _| panic!("Lost focus must prevent input"),
+                || false,
+            );
+        }
     }
     #[test]
     fn ViewPreferenceRoundTrip() {
@@ -2218,10 +2727,7 @@ mod tests {
     }
     #[test]
     fn RepeatAndDoubleClicks() {
-        let Gate = Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        };
+        let Gate = Gate::New(1);
         let (Tx, _Rx) = mpsc::channel();
         let mut P = Profile::default();
         P.Millis = 1;
@@ -2241,10 +2747,7 @@ mod tests {
     }
     #[test]
     fn ScreenshotSettingsReachRequestedClickRate() {
-        let Gate = Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        };
+        let Gate = Gate::New(1);
         let (Tx, _Rx) = mpsc::channel();
         let mut P = Profile::default();
         P.Millis = 1;
@@ -2293,10 +2796,7 @@ mod tests {
         );
         let Late = Start + Duration::from_millis(200);
         assert_eq!(timing::NextDeadline(Start, Late, Period), Late + Period);
-        let Gate = Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        };
+        let Gate = Gate::New(1);
         let (Tx, _Rx) = mpsc::channel();
         let mut P = Profile::default();
         P.Millis = 20;
@@ -2322,10 +2822,7 @@ mod tests {
     }
     #[test]
     fn HighResolutionTimerCancelsDuringLongInterval() {
-        let Gate = Arc::new(Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        });
+        let Gate = Arc::new(Gate::New(1));
         let Other = Gate.clone();
         let Worker = thread::spawn(move || {
             timing::PreciseWaiter::New()
@@ -2344,10 +2841,7 @@ mod tests {
         // A Windows hook may need the cancelling thread while SendInput is in progress.
         // Emulate that dependency without installing hooks or sending real mouse input.
         for Playback in [false, true] {
-            let Gate = Arc::new(Gate {
-                Epoch: Mutex::new(1),
-                Wake: Condvar::new(),
-            });
+            let Gate = Arc::new(Gate::New(1));
             let Other = Gate.clone();
             let (InFlight, Ready) = mpsc::channel();
             let (Cancelled, Acknowledged) = mpsc::channel();
@@ -2392,10 +2886,7 @@ mod tests {
     }
     #[test]
     fn CancellationInterruptsLongWait() {
-        let Gate = Arc::new(Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        });
+        let Gate = Arc::new(Gate::New(1));
         let Other = Gate.clone();
         let Started = Instant::now();
         let Worker = thread::spawn(move || Other.Wait(1, Duration::from_secs(60)));
@@ -2406,10 +2897,7 @@ mod tests {
     }
     #[test]
     fn PlaybackHonorsCoordinatesAndLimit() {
-        let Gate = Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        };
+        let Gate = Gate::New(1);
         let (Tx, _Rx) = mpsc::channel();
         let mut P = Profile::default();
         P.Repeat = 2;
@@ -2437,10 +2925,7 @@ mod tests {
     }
     #[test]
     fn InputFailureStopsWorker() {
-        let Gate = Gate {
-            Epoch: Mutex::new(1),
-            Wake: Condvar::new(),
-        };
+        let Gate = Gate::New(1);
         let (Tx, Rx) = mpsc::channel();
         let mut P = Profile::default();
         P.Millis = 1;
@@ -2454,7 +2939,9 @@ mod tests {
             &Tx,
             |_, _| Err("blocked".into()),
         );
-        assert!(matches!(Rx.recv().unwrap(), EngineEvent::Failed(1, _)));
+        assert!(Rx
+            .try_iter()
+            .any(|E| matches!(E, EngineEvent::Failed(1, _))));
     }
     #[test]
     fn NativeControlsAndHeldFlow() {
@@ -2494,10 +2981,7 @@ mod tests {
             let (InputTx, InputRx) = mpsc::channel();
             let (EngineTx, EngineRx) = mpsc::channel();
             let (JobTx, JobRx) = mpsc::channel();
-            let Gate = Arc::new(Gate {
-                Epoch: Mutex::new(0),
-                Wake: Condvar::new(),
-            });
+            let Gate = Arc::new(Gate::New(0));
             let Font = CreateFontW(
                 -17,
                 0,
@@ -2533,6 +3017,11 @@ mod tests {
             let Brush = CreateSolidBrush(appearance::BACKGROUND);
             let InputBrush = CreateSolidBrush(appearance::SURFACE);
             let mut State = App {
+                PendingPlayback: false,
+                SafetyRevision: 0,
+                IgnoreInputsBefore: Instant::now(),
+                InputAvailable: true,
+                FocusChoices: vec![],
                 Preferences: lifecycle::Preferences::default(),
                 Tray: None,
                 Updates: None,
@@ -2613,7 +3102,7 @@ mod tests {
                         if let Some((X, Y, W, H)) = C.RectFor(View) {
                             assert_eq!(H, 32);
                             assert!(X >= 0 && X + W <= 834);
-                            assert!(Y + H <= if View == ViewMode::Simple { 555 } else { 757 });
+                            assert!(Y + H <= if View == ViewMode::Simple { 535 } else { 797 });
                         }
                     }
                 }
@@ -2624,6 +3113,16 @@ mod tests {
             State.Set(MINCPS, "6");
             State.Set(MAXCPS, "10");
             State.UpdateEnabled();
+            assert_eq!(IsWindowEnabled(GetDlgItem(Window, MILLI)), 0);
+            State.Keys = vec![6];
+            State.Command(MODE, 1);
+            assert!(State.Get(STATUS).contains("Mouse 5 clicks while held"));
+            assert!(State.Get(START).contains("Hold Mouse 5"));
+            State.Select(KIND, 1);
+            State.Command(KIND, 1);
+            assert!(State.Get(EFFECTIVE).contains("3.0-5.0 pairs/s"));
+            State.Select(KIND, 0);
+            State.Keys = vec![4];
             assert!(State.ReadProfile().unwrap().Held);
             State.Command(BIND, 0);
             State.Binding = Some(Instant::now());
@@ -2665,10 +3164,22 @@ mod tests {
             State.Tick();
             assert!(!State.Active);
             assert!(State.Get(STATUS).contains("F12"));
+            let Before = TEXT_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+            State.Active = true;
+            for N in 0..100 {
+                EngineTx.send(EngineEvent::Count(State.Epoch, N)).unwrap();
+                State.Tick();
+            }
+            State.Active = false;
+            let Writes = TEXT_WRITES.load(std::sync::atomic::Ordering::Relaxed) - Before;
+            println!(
+                "[PulseClick:Performance] Hidden status writes for 100 progress updates: {Writes}"
+            );
+            assert_eq!(Writes, 0, "Hidden sessions must not redraw their progress");
 
             // Advanced configuration remains the exact same profile in either view,
             // including after saving/reloading, and while a job is active.
-            State.SetCheck(REPEAT, true);
+            State.Select(STOP_KIND, 1);
             State.Set(TIMES, "17");
             State.SetCheck(FIXED, true);
             State.Set(POSX, "-300");
@@ -2686,7 +3197,7 @@ mod tests {
                 let IsShown =
                     |Id| GetWindowLongW(GetDlgItem(Window, Id), -16) as u32 & 0x10000000 != 0;
                 assert_eq!(IsShown(RAMP), View == ViewMode::Advanced);
-                assert_eq!(IsShown(REPEAT), View == ViewMode::Advanced);
+                assert_eq!(IsShown(STOP_KIND), View == ViewMode::Advanced);
                 assert_eq!(IsShown(ADVANCED_SUMMARY), View == ViewMode::Simple);
                 assert!(IsShown(START) && IsShown(STOP) && IsShown(VIEW));
             }
@@ -2709,6 +3220,21 @@ mod tests {
             assert_eq!(State.Count, Count);
             assert_eq!(State.ReadProfile().unwrap(), Config);
             State.Stop("Test finished");
+            State.Select(STOP_KIND, 2);
+            State.Set(DURATION, "30");
+            State.SetCheck(FOCUS, true);
+            State.FocusChoices = vec![("Minecraft".into(), "C:\\Games\\javaw.exe".into())];
+            State.FillApplications();
+            let Timed = State.ReadProfile().unwrap();
+            assert_eq!(Timed.DurationSeconds, 30);
+            assert_eq!(Timed.Repeat, 0);
+            assert!(Timed.FocusEnabled);
+            State.ApplyView(ViewMode::Simple);
+            assert_eq!(State.ReadProfile().unwrap(), Timed);
+            State.InputAvailable = false;
+            State.Start(false);
+            assert!(!State.Active);
+            assert!(State.Get(STATUS).contains("monitoring is unavailable"));
             // A view switch must not discard partially entered values or force validation.
             State.Set(MINCPS, "draft");
             State.ApplyView(ViewMode::Advanced);

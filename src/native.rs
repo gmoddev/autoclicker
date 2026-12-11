@@ -1,6 +1,7 @@
 #![allow(non_snake_case, dead_code)]
 use std::ffi::c_void;
 pub type HWND = isize;
+pub const INPUT_TAG: usize = 0x50554c53;
 pub fn Wide(Text: &str) -> Vec<u16> {
     Text.encode_utf16().chain(Some(0)).collect()
 }
@@ -163,6 +164,8 @@ extern "system" {
     pub fn GetMessageW(Message: *mut MSG, Window: HWND, Min: u32, Max: u32) -> i32;
     pub fn PeekMessageW(Message: *mut MSG, Window: HWND, Min: u32, Max: u32, Remove: u32) -> i32;
     pub fn PostThreadMessageW(Thread: u32, Message: u32, W: usize, L: isize) -> i32;
+    pub fn PostMessageW(Window: HWND, Message: u32, W: usize, L: isize) -> i32;
+    pub fn IsWindowVisible(Window: HWND) -> i32;
     pub fn TranslateMessage(Message: *const MSG) -> i32;
     pub fn DispatchMessageW(Message: *const MSG) -> isize;
     pub fn IsDialogMessageW(Window: HWND, Message: *const MSG) -> i32;
@@ -223,6 +226,20 @@ extern "system" {
         Tolerance: u32,
     ) -> i32;
     pub fn WaitForSingleObject(Handle: isize, Milliseconds: u32) -> u32;
+    pub fn CreateEventW(
+        Attributes: *const c_void,
+        Manual: i32,
+        Initial: i32,
+        Name: *const u16,
+    ) -> isize;
+    pub fn SetEvent(Event: isize) -> i32;
+    pub fn ResetEvent(Event: isize) -> i32;
+    pub fn WaitForMultipleObjects(
+        Count: u32,
+        Handles: *const isize,
+        All: i32,
+        Milliseconds: u32,
+    ) -> u32;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -302,7 +319,7 @@ unsafe fn ClickInputs(Button: usize, Position: Option<(i32, i32)>) -> Result<Vec
                     Data: 0,
                     Flags: 0xc001,
                     Time: 0,
-                    Extra: 0,
+                    Extra: INPUT_TAG,
                 },
             },
         });
@@ -317,7 +334,7 @@ unsafe fn ClickInputs(Button: usize, Position: Option<(i32, i32)>) -> Result<Vec
                     Data,
                     Flags,
                     Time: 0,
-                    Extra: 0,
+                    Extra: INPUT_TAG,
                 },
             },
         });
@@ -364,6 +381,7 @@ mod tests {
                     assert_eq!(Mouse.Flags & 0xc001, 0);
                     assert_eq!((Mouse.Dx, Mouse.Dy), (0, 0));
                     assert_eq!(Mouse.Data, Data);
+                    assert_eq!(Mouse.Extra, INPUT_TAG);
                 }
             }
         }

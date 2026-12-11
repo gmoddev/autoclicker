@@ -43,20 +43,16 @@ impl PreciseWaiter {
                     GetLastError()
                 ));
             }
-            loop {
-                if !Gate.Current(Epoch) {
-                    return Ok(false);
-                }
-                match WaitForSingleObject(self.Timer, 10) {
-                    0 => return Ok(Gate.Current(Epoch)),
-                    258 => {}
-                    _ => {
-                        return Err(format!(
-                            "Click timer wait failed (Windows error {}).",
-                            GetLastError()
-                        ))
-                    }
-                }
+            if Gate.Event == 0 {
+                return Err("The cancellation event is unavailable.".into());
+            }
+            match WaitForMultipleObjects(2, [Gate.Event, self.Timer].as_ptr(), 0, u32::MAX) {
+                0 => Ok(false),
+                1 => Ok(Gate.Current(Epoch)),
+                _ => Err(format!(
+                    "Click timer wait failed (Windows error {}).",
+                    GetLastError()
+                )),
             }
         }
     }

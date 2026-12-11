@@ -367,6 +367,7 @@ pub fn OpenWithVisibility(Parent: HWND, Mode: Mode, Visible: bool) -> Result<HWN
             }
         }
         let Class = WNDCLASSW {
+            hIcon: LoadIconW(GetModuleHandleW(null()), 1usize as *const u16),
             lpfnWndProc: Some(Proc),
             hInstance: GetModuleHandleW(null()),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),

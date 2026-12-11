@@ -25,11 +25,21 @@ Prefer a portable copy? Download the [Windows x64 ZIP](https://github.com/gmodde
 
 Mouse 3, the middle mouse button, is the default hotkey. The wheel's scrolling motion is not a held button. Physical hotkeys still reach the application you are using.
 
-Use **Show advanced** at the bottom for random CPS, a configurable speed ramp, repeat limits, fixed positions, and click recording. **Hide advanced** collapses those controls while keeping their settings active. The compact view shows a summary of the advanced options in use.
+Use **Show advanced** at the bottom for random CPS, a configurable speed ramp, stop conditions, focus protection, fixed positions, and click recording. **Hide advanced** collapses those controls while keeping their settings active. Settings sits below the profile buttons. Random CPS disables the fixed interval fields. The effective rate display includes individual clicks and double-click pairs.
 
 **Random CPS** samples a new rate between your minimum and maximum for each click. It takes priority over the fixed interval. **Ramp up** starts at the configured CPS and reaches the target rate over the chosen duration. Each activation starts a fresh ramp.
 
 CPS counts individual clicks in both click modes. Double-click mode groups consecutive clicks into pairs for the repeat counter. Three double-click cycles produce six clicks. The live CPS display measures emitted input; the application receiving it may register a different rate.
+
+## Stop conditions
+
+Choose **Until stopped**, **After click cycles**, or **After duration**. Duration is in seconds, from 1 second to 24 hours, and includes the ramp. It applies to clicking and recording playback, including waits longer than the time limit. Held activation stops when you release the hotkey.
+
+For focus protection, open the application you want to use, check **Stop when selected application loses focus**, click **Refresh**, and select it. Switch to that application and use your hotkey to start. Clicking stops if another application takes focus or the selected process exits. The executable is saved in the profile; each activation checks the current foreground process again. Multiple windows belonging to that process count as the same application.
+
+For playback with focus protection, click **Play recording**, switch to the selected application, and use your hotkey. Playback uses recorded coordinates, so use a recording appropriate for that window and display arrangement.
+
+Windows lock, sleep, and session disconnect always stop clicking and recording. Unlocking, waking, reconnecting, or returning to the selected application never resumes the old job. Release your hotkey and activate it again to start a new session. Monitoring failures prevent clicking and appear in the app status without a popup.
 
 ## Tray and closing behavior
 
@@ -39,11 +49,19 @@ When hiding is enabled, X keeps PulseClick running. Hotkeys, recording, and clic
 
 ## Profiles and recordings
 
-Create, duplicate, rename, and save profiles in the side panel. Each profile includes the hotkey, activation mode, speed, position, repeat limit, and recording. Valid edits save when you switch profiles or close normally.
+Create, duplicate, rename, and save profiles in the side panel. Each profile includes the hotkey, activation mode, speed, position, stop condition, focus target, and recording. Selecting a profile makes it active immediately; the active entry is marked. Valid edits save when you switch profiles or close normally.
 
-**Record clicks** captures physical mouse clicks outside PulseClick after a one-second preparation period. It records positions, buttons, and timing. F12 finishes recording. Playback uses those recorded positions and delays. Its repeat count controls complete recording loops; an unchecked limit means it continues until stopped. Typing, dragging, and scrolling are not recorded.
+**Record clicks** captures physical mouse clicks outside PulseClick after a one-second preparation period. It records positions, buttons, and timing. F12 finishes recording. Playback uses those recorded positions and delays. Its cycle limit counts complete recording loops; **Until stopped** continues until stopped. Typing, dragging, and scrolling are not recorded.
 
 Profiles and preferences are stored in `%LOCALAPPDATA%\PulseClick`. The installed executable is in `%LOCALAPPDATA%\Programs\PulseClick`. Uninstalling keeps your profiles and preferences, and removes the app's startup entry and shortcut.
+
+Version 1.6 reads existing profiles and saves an extended format. Before converting an older file, it keeps a `profiles-v1-backup.txt` copy in that folder. Older versions cannot read the new format.
+
+## Performance
+
+Input monitoring uses asynchronous Windows Raw Input instead of low-level global hooks. Click deadlines wait on a high-resolution timer and cancellation event without polling. Visible progress updates are limited to approximately four per second, and hidden progress does not redraw controls. Follow-cursor clicks do not inject cursor movement.
+
+These changes remove avoidable work. They do not establish a Minecraft FPS improvement. Mock timing tests reached approximately 21.5 CPS after the ramp with a 20-23 CPS target and simulated input overhead. Game frame times and registered CPS have not been measured. See [performance checks](PERFORMANCE.md).
 
 ## Updates
 
