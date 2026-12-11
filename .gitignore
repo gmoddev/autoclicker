@@ -1,0 +1,6 @@
+/target/
+/TestResults/
+/artifacts/
+/*.exe
+/*.zip
+
