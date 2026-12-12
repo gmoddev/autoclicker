@@ -40,6 +40,10 @@ Use **Show advanced** at the bottom for random CPS, a configurable speed ramp, s
 
 **Random CPS** samples a new rate between your minimum and maximum for each click. It takes priority over the fixed interval. **Ramp up** starts at the configured CPS and reaches the target rate over the chosen duration. Each activation starts a fresh ramp.
 
+With **Random CPS** enabled, use **Timing pattern** in the Advanced sidebar to choose **Independent randomness** or **Correlated variation**. Correlated variation blends each new sample with the preceding sample. **Timing smoothness** accepts 0–95%; higher values make changes more gradual and concentrate rates closer to the midpoint. The default is 80%, and 0% matches independent randomness. Min/Max remain the target bounds, while ramp-up can start below them. These settings are saved per profile and stay active when Advanced is hidden.
+
+The pattern option is informed by multilingual tapping research, but it is a synthetic timing model rather than measured human clicking. See [research, sources and configuration variables](docs/TimingResearch.md).
+
 CPS counts individual clicks in both click modes. Double-click mode groups consecutive clicks into pairs for the repeat counter. Three double-click cycles produce six clicks. The live CPS display measures emitted input; the application receiving it may register a different rate.
 
 ## Stop conditions
@@ -67,6 +71,8 @@ Create, duplicate, rename, and save profiles in the side panel. Each profile inc
 Profiles and preferences are stored in `%LOCALAPPDATA%\PulseClick`. Installed program files use the `qck\PulseClick` folder under the selected installation root. Uninstalling keeps your profiles and preferences and removes the installation's registration, shortcut, and your startup entry.
 
 Version 1.6 reads existing profiles and saves an extended format. Before converting an older file, it keeps a `profiles-v1-backup.txt` copy in that folder. Older versions cannot read the new format.
+
+Version 1.7 adds profile format 3 for timing pattern and smoothness. Version 1 and 2 profiles migrate with independent timing preserved; format 2 receives a `profiles-v2-backup.txt` copy before conversion.
 
 ## Performance
 

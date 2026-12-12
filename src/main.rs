@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod appearance;
+mod click_pattern;
+use click_pattern::{PatternSampler, TimingPattern};
 mod hooks;
 mod lifecycle;
 mod native;
@@ -53,6 +55,8 @@ struct Profile {
     Keys: Vec<u32>,
     Held: bool,
     Random: bool,
+    TimingPattern: TimingPattern,
+    TimingMemory: f64,
     MinCps: f64,
     MaxCps: f64,
     Ramp: bool,
@@ -81,6 +85,8 @@ impl Default for Profile {
             Keys: vec![4],
             Held: false,
             Random: false,
+            TimingPattern: TimingPattern::Independent,
+            TimingMemory: 0.8,
             MinCps: 8.0,
             MaxCps: 12.0,
             Ramp: false,
@@ -99,6 +105,9 @@ impl Profile {
             .checked_add(self.Millis)
     }
     fn Validate(&self) -> Result<(), String> {
+        if !self.TimingMemory.is_finite() || !(0.0..=0.95).contains(&self.TimingMemory) {
+            return Err("Timing smoothness must be between 0 and 95 percent.".into());
+        }
         if self.DurationSeconds > 86400 || (self.DurationSeconds > 0 && self.Repeat > 0) {
             return Err("Choose one stop condition, with a duration of at most 24 hours.".into());
         }
@@ -157,7 +166,7 @@ impl Profile {
 }
 
 fn Encode(Profiles: &[Profile], Selected: usize) -> String {
-    let mut Text = format!("PulseClick 2\nselected {Selected}\n");
+    let mut Text = format!("PulseClick 3\nselected {Selected}\n");
     for P in Profiles {
         let Name = P
             .Name
@@ -172,7 +181,7 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
             .collect::<Vec<_>>()
             .join(",");
         Text.push_str(&format!(
-            "profile {Name} {} {} {} {} {} {} {} {} {} {} {Keys} {} {} {} {} {} {} {} {} {} {} {}\n",
+            "profile {Name} {} {} {} {} {} {} {} {} {} {} {Keys} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
             P.Hours,
             P.Minutes,
             P.Seconds,
@@ -193,7 +202,9 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
             P.DurationSeconds,
             P.FocusEnabled as u8,
             Hex(&P.FocusExe),
-            Hex(&P.FocusLabel)
+            Hex(&P.FocusLabel),
+            P.TimingPattern as u8,
+            P.TimingMemory
         ));
         for C in &P.Recording {
             Text.push_str(&format!(
@@ -228,7 +239,10 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
         || "The profile file is invalid. Your existing file has been left intact.".to_string();
     let mut Lines = Text.lines();
     let Version = Lines.next();
-    if !matches!(Version, Some("PulseClick 1" | "PulseClick 2")) {
+    if !matches!(
+        Version,
+        Some("PulseClick 1" | "PulseClick 2" | "PulseClick 3")
+    ) {
         return Err(ParseError());
     }
     let Selected = Lines
@@ -241,7 +255,9 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
         let F: Vec<_> = Line.split_whitespace().collect();
         if F.first() == Some(&"profile")
             && F.len()
-                == if Version == Some("PulseClick 2") {
+                == if Version == Some("PulseClick 3") {
+                    26
+                } else if Version == Some("PulseClick 2") {
                     24
                 } else {
                     20
@@ -281,19 +297,29 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
                     .map_err(|_| ParseError())?,
                 Held: B(13)?,
                 Random: B(14)?,
+                TimingPattern: if F.len() == 26 {
+                    match F[24] {
+                        "0" => TimingPattern::Independent,
+                        "1" => TimingPattern::Correlated,
+                        _ => return Err(ParseError()),
+                    }
+                } else {
+                    TimingPattern::Independent
+                },
+                TimingMemory: if F.len() == 26 { D(25)? } else { 0.8 },
                 MinCps: D(15)?,
                 MaxCps: D(16)?,
                 Ramp: B(17)?,
                 StartCps: D(18)?,
                 RampSeconds: D(19)?,
-                DurationSeconds: if F.len() == 24 { N(20)? } else { 0 },
-                FocusEnabled: F.len() == 24 && B(21)?,
-                FocusExe: if F.len() == 24 {
+                DurationSeconds: if F.len() >= 24 { N(20)? } else { 0 },
+                FocusEnabled: F.len() >= 24 && B(21)?,
+                FocusExe: if F.len() >= 24 {
                     Unhex(F[22]).ok_or_else(ParseError)?
                 } else {
                     String::new()
                 },
-                FocusLabel: if F.len() == 24 {
+                FocusLabel: if F.len() >= 24 {
                     Unhex(F[23]).ok_or_else(ParseError)?
                 } else {
                     String::new()
@@ -333,8 +359,15 @@ fn DataPath() -> PathBuf {
 }
 fn Save(Profiles: &[Profile], Selected: usize) -> Result<(), String> {
     let Path = DataPath();
-    if fs::read_to_string(&Path).is_ok_and(|T| T.lines().next() == Some("PulseClick 1")) {
-        let Backup = Path.with_file_name("profiles-v1-backup.txt");
+    let Previous = fs::read_to_string(&Path)
+        .ok()
+        .and_then(|T| match T.lines().next() {
+            Some("PulseClick 1") => Some(1),
+            Some("PulseClick 2") => Some(2),
+            _ => None,
+        });
+    if let Some(Version) = Previous {
+        let Backup = Path.with_file_name(format!("profiles-v{Version}-backup.txt"));
         if !Backup.exists() {
             fs::copy(&Path, Backup)
                 .map_err(|E| format!("Could not back up existing profiles: {E}"))?;
@@ -670,6 +703,7 @@ fn RunJobControlled<
     let mut RateWindow = Started;
     let mut RateClicks = 0u64;
     let mut LastProgress = Started;
+    let mut PatternState = PatternSampler::default();
     'Run: loop {
         if !Gate.Current(Job.Epoch) || StopAt.is_some_and(|At| Instant::now() >= At) || !Allows() {
             break;
@@ -722,7 +756,11 @@ fn RunJobControlled<
                     Now,
                     P.Delay(
                         Now.duration_since(Started).as_secs_f64(),
-                        RandomUnit(&mut Seed),
+                        if P.Random {
+                            PatternState.Next(P.TimingPattern, P.TimingMemory, &mut Seed)
+                        } else {
+                            0.5
+                        },
                     ),
                 );
                 if let Some(At) = StopAt {
@@ -833,6 +871,8 @@ const REFRESH: i32 = 140;
 const EFFECTIVE: i32 = 141;
 const STATS: i32 = 142;
 const STOP_KIND: i32 = 143;
+const TIMING_PATTERN: i32 = 144;
+const TIMING_MEMORY: i32 = 145;
 
 struct App {
     PendingPlayback: bool,
@@ -1079,6 +1119,16 @@ impl App {
         self.Label("Profiles include all settings.", 564, 432, 250);
         self.Label("F12 always stops activity.", 564, 460, 250);
         self.Label("Lock and sleep always stop.", 564, 488, 250);
+        self.Label("Timing pattern", 564, 530, 250);
+        self.Combo(
+            &["Independent randomness", "Correlated variation"],
+            TIMING_PATTERN,
+            564,
+            556,
+            250,
+        );
+        self.Label("Timing smoothness (%)", 564, 594, 250);
+        self.Edit("80", TIMING_MEMORY, 564, 618, 250);
         self.Button("Show advanced", VIEW, 20, 752, 794);
     }
     unsafe fn FillApplications(&self) {
@@ -1178,7 +1228,12 @@ impl App {
         let mut Active = Vec::new();
         if self.Checked(RANDOM) {
             Active.push(format!(
-                "random {}–{} CPS",
+                "{} {}–{} CPS",
+                if self.Selection(TIMING_PATTERN) == 1 {
+                    "correlated"
+                } else {
+                    "random"
+                },
                 self.Get(MINCPS),
                 self.Get(MAXCPS)
             ));
@@ -1277,6 +1332,12 @@ impl App {
             Keys: self.Keys.clone(),
             Held: self.Selection(MODE) == 1,
             Random: self.Checked(RANDOM),
+            TimingPattern: if self.Selection(TIMING_PATTERN) == 1 {
+                TimingPattern::Correlated
+            } else {
+                TimingPattern::Independent
+            },
+            TimingMemory: D(TIMING_MEMORY)? / 100.0,
             MinCps: D(MINCPS)?,
             MaxCps: D(MAXCPS)?,
             Ramp: self.Checked(RAMP),
@@ -1329,6 +1390,8 @@ impl App {
         self.Select(BUTTON, P.Button);
         self.Select(KIND, P.Double as usize);
         self.Select(MODE, P.Held as usize);
+        self.Select(TIMING_PATTERN, P.TimingPattern as usize);
+        self.Set(TIMING_MEMORY, &(P.TimingMemory * 100.0).to_string());
         for (Id, Value) in [
             (REPEAT, P.Repeat > 0),
             (FIXED, P.Fixed),
@@ -1346,6 +1409,14 @@ impl App {
     }
     unsafe fn UpdateEnabled(&self) {
         let Editable = !self.Active && self.Recording.is_none();
+        EnableWindow(
+            GetDlgItem(self.Window, TIMING_PATTERN),
+            (Editable && self.Checked(RANDOM)) as i32,
+        );
+        EnableWindow(
+            GetDlgItem(self.Window, TIMING_MEMORY),
+            (Editable && self.Checked(RANDOM) && self.Selection(TIMING_PATTERN) == 1) as i32,
+        );
         for Id in [DURATION, FOCUS, APPLICATION, REFRESH, STOP_KIND] {
             EnableWindow(GetDlgItem(self.Window, Id), Editable as i32);
         }
@@ -1587,6 +1658,7 @@ impl App {
                     self.Ready();
                 }
             }
+            TIMING_PATTERN if Notification == 1 => self.UpdateEnabled(),
             BIND => {
                 self.Stop("Waiting for a key or mouse button. Modifier chords are supported; F12 cancels.");
                 self.Binding = Some(Instant::now() + Duration::from_millis(300));
@@ -2423,6 +2495,8 @@ mod tests {
         P.Keys = vec![4, 162];
         P.Held = true;
         P.Random = true;
+        P.TimingPattern = TimingPattern::Correlated;
+        P.TimingMemory = 0.65;
         P.Ramp = true;
         P.DurationSeconds = 60;
         P.FocusEnabled = true;
@@ -2451,7 +2525,7 @@ mod tests {
         let Legacy = Encoded
             .lines()
             .map(|L| {
-                if L == "PulseClick 2" {
+                if L == "PulseClick 3" {
                     "PulseClick 1".into()
                 } else if L.starts_with("profile ") {
                     L.split_whitespace().take(20).collect::<Vec<_>>().join(" ")
@@ -2579,6 +2653,63 @@ mod tests {
         P = Profile::default();
         P.Keys = vec![123];
         assert!(P.Validate().is_err());
+        for Memory in [f64::NAN, f64::INFINITY, -0.01, 0.951] {
+            let P = Profile {
+                TimingMemory: Memory,
+                ..Profile::default()
+            };
+            assert!(P.Validate().is_err());
+        }
+    }
+    #[test]
+    fn VersionTwoProfilesKeepTheirFocusAndDurationSettings() {
+        let Original = Profile {
+            DurationSeconds: 15,
+            FocusEnabled: true,
+            FocusExe: "C:\\Apps\\Test.exe".into(),
+            FocusLabel: "Test app".into(),
+            Random: true,
+            ..Profile::default()
+        };
+        let Encoded = Encode(&[Original.clone()], 0);
+        let Legacy = Encoded
+            .lines()
+            .map(|L| {
+                if L == "PulseClick 3" {
+                    "PulseClick 2".into()
+                } else if L.starts_with("profile ") {
+                    L.split_whitespace().take(24).collect::<Vec<_>>().join(" ")
+                } else {
+                    L.into()
+                }
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert_eq!(Decode(&Legacy).unwrap(), (vec![Original], 0));
+    }
+    #[test]
+    fn CorrelatedClickIntervalsRespectRateBoundsAndRamp() {
+        let mut P = Profile {
+            Random: true,
+            MinCps: 20.0,
+            MaxCps: 23.0,
+            TimingPattern: TimingPattern::Correlated,
+            ..Profile::default()
+        };
+        let mut State = PatternSampler::default();
+        let mut Seed = 47;
+        for _ in 0..10000 {
+            let Delay = P.Delay(10.0, State.Next(P.TimingPattern, P.TimingMemory, &mut Seed));
+            let Cps = 1.0 / Delay.as_secs_f64();
+            assert!((19.99999..=23.00001).contains(&Cps));
+        }
+        P.Ramp = true;
+        P.StartCps = 15.0;
+        P.RampSeconds = 1.0;
+        assert!((1.0 / P.Delay(0.0, 0.9).as_secs_f64() - 15.0).abs() < 0.0001);
+        P.Random = false;
+        P.Ramp = false;
+        assert_eq!(P.Delay(10.0, 0.1), P.Delay(10.0, 0.9));
     }
     #[test]
     fn RandomAndRampRates() {
@@ -2736,23 +2867,33 @@ mod tests {
     }
     #[test]
     fn RepeatAndDoubleClicks() {
-        let Gate = Gate::New(1);
-        let (Tx, _Rx) = mpsc::channel();
-        let mut P = Profile::default();
-        P.Millis = 1;
-        P.Repeat = 3;
-        P.Double = true;
-        let Job = Job {
-            Profile: P,
-            Playback: false,
-            Epoch: 1,
-        };
-        let mut Count = 0;
-        RunJob(&Job, &Gate, &Tx, |_, _| {
-            Count += 1;
-            Ok(())
-        });
-        assert_eq!(Count, 6);
+        for (Random, Pattern) in [
+            (false, TimingPattern::Independent),
+            (true, TimingPattern::Independent),
+            (true, TimingPattern::Correlated),
+        ] {
+            let Gate = Gate::New(1);
+            let (Tx, _Rx) = mpsc::channel();
+            let mut P = Profile::default();
+            P.Millis = 1;
+            P.Repeat = 3;
+            P.Double = true;
+            P.Random = Random;
+            P.MinCps = 1000.0;
+            P.MaxCps = 1000.0;
+            P.TimingPattern = Pattern;
+            let Job = Job {
+                Profile: P,
+                Playback: false,
+                Epoch: 1,
+            };
+            let mut Count = 0;
+            RunJob(&Job, &Gate, &Tx, |_, _| {
+                Count += 1;
+                Ok(())
+            });
+            assert_eq!(Count, 6);
+        }
     }
     #[test]
     fn ScreenshotSettingsReachRequestedClickRate() {
@@ -3237,6 +3378,24 @@ mod tests {
             assert_eq!(State.Count, Count);
             assert_eq!(State.ReadProfile().unwrap(), Config);
             State.Stop("Test finished");
+            State.Select(TIMING_PATTERN, 1);
+            State.Set(TIMING_MEMORY, "75");
+            State.Command(TIMING_PATTERN, 1);
+            let Pattern = State.ReadProfile().unwrap();
+            assert_eq!(Pattern.TimingPattern, TimingPattern::Correlated);
+            assert_eq!(Pattern.TimingMemory, 0.75);
+            State.ApplyView(ViewMode::Simple);
+            assert_eq!(State.ReadProfile().unwrap(), Pattern);
+            assert!(State.Get(ADVANCED_SUMMARY).contains("correlated"));
+            State.Profiles[0] = Pattern.clone();
+            State.LoadProfile();
+            assert_eq!(State.ReadProfile().unwrap(), Pattern);
+            State.ApplyView(ViewMode::Advanced);
+            preview::Render(Window, "TestResults/Correlated.bmp");
+            State.ApplyView(ViewMode::Simple);
+            State.Set(TIMING_MEMORY, "96");
+            assert!(State.ReadProfile().is_err());
+            State.Set(TIMING_MEMORY, "75");
             State.Select(STOP_KIND, 2);
             State.Set(DURATION, "30");
             State.SetCheck(FOCUS, true);

@@ -13,7 +13,8 @@ New-Item -ItemType Directory -Path artifacts -Force | Out-Null
 Copy-Item -LiteralPath 'target\release\PulseClick.exe' -Destination 'artifacts\PulseClick.exe' -Force
 Copy-Item -LiteralPath 'target\release\PulseClick.exe' -Destination 'artifacts\PulseClickSetup.exe' -Force
 Copy-Item -LiteralPath 'README.md','PERFORMANCE.md','RELEASE_NOTES.md' -Destination 'artifacts' -Force
-Compress-Archive -LiteralPath 'artifacts\PulseClick.exe','artifacts\README.md','artifacts\PERFORMANCE.md','artifacts\RELEASE_NOTES.md' -DestinationPath 'artifacts\PulseClick-Windows-x64.zip' -Force
+Copy-Item -LiteralPath 'docs' -Destination 'artifacts' -Recurse -Force
+Compress-Archive -LiteralPath 'artifacts\PulseClick.exe','artifacts\README.md','artifacts\PERFORMANCE.md','artifacts\RELEASE_NOTES.md','artifacts\docs' -DestinationPath 'artifacts\PulseClick-Windows-x64.zip' -Force
 $Images = 'PulseClick.exe','PulseClickSetup.exe','PulseClick-Windows-x64.zip'
 $Hashes = foreach ($Name in $Images) {
     $Hash = Get-FileHash -LiteralPath (Join-Path artifacts $Name) -Algorithm SHA256
