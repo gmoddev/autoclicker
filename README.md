@@ -2,6 +2,10 @@
 
 PulseClick is a small Windows auto clicker written in Rust. It supports keyboard and mouse hotkeys, clicking while a key is held, random click rates, speed ramps, and saved profiles.
 
+<p align="center">
+  <img src="docs/images/PulseClick-Advanced.png" alt="PulseClick with Advanced settings open, showing random CPS, ramp controls, stop conditions, and profiles" width="840">
+</p>
+
 ## Install
 
 [Download PulseClickSetup.exe](https://github.com/gmoddev/autoclicker/releases/latest/download/PulseClickSetup.exe), open it, and choose the options you want:
