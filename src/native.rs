@@ -359,9 +359,140 @@ pub unsafe fn SendClick(Button: usize, Position: Option<(i32, i32)>) -> Result<(
     }
     Ok(())
 }
+pub fn WithRelease<S: FnMut(bool) -> Result<(), String>, W: FnOnce()>(
+    mut Send: S,
+    Wait: W,
+) -> Result<(), String> {
+    struct Guard<'a, S: FnMut(bool) -> Result<(), String>>(&'a mut S, bool);
+    impl<S: FnMut(bool) -> Result<(), String>> Drop for Guard<'_, S> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = (self.0)(false);
+            }
+        }
+    }
+    let mut ReleaseGuard = Guard(&mut Send, true);
+    (ReleaseGuard.0)(true)?;
+    Wait();
+    let Result = (ReleaseGuard.0)(false);
+    if Result.is_ok() {
+        ReleaseGuard.1 = false;
+    }
+    Result
+}
+pub unsafe fn SendHeldClick(
+    Button: usize,
+    Position: Option<(i32, i32)>,
+    Hold: std::time::Duration,
+    Gate: &crate::Gate,
+    Epoch: u64,
+) -> Result<(), String> {
+    if Hold.is_zero() {
+        return SendClick(Button, Position);
+    }
+    let Inputs = ClickInputs(Button, Position)?;
+    WithRelease(
+        |Down| {
+            let Slice = if Down {
+                &Inputs[..Inputs.len() - 1]
+            } else {
+                &Inputs[Inputs.len() - 1..]
+            };
+            if SendInput(
+                Slice.len() as u32,
+                Slice.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) == Slice.len() as u32
+            {
+                Ok(())
+            } else {
+                Err("Windows blocked mouse input. Clicking stopped.".into())
+            }
+        },
+        || {
+            Gate.Wait(Epoch, Hold);
+        },
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn HeldInputAlwaysReleasesOnCancellationAndPanic() {
+        let mut Events = vec![];
+        WithRelease(
+            |D| {
+                Events.push(D);
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(Events, vec![true, false]);
+        Events.clear();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = WithRelease(
+                |D| {
+                    Events.push(D);
+                    Ok(())
+                },
+                || panic!("mock cancellation"),
+            );
+        }));
+        assert_eq!(Events, vec![true, false]);
+    }
+    #[test]
+    fn FailedDownReleasesAndFailedUpRetries() {
+        for FailDown in [true, false] {
+            let mut Events = vec![];
+            let mut Failed = false;
+            assert!(WithRelease(
+                |Down| {
+                    Events.push(Down);
+                    if !Failed && Down == FailDown {
+                        Failed = true;
+                        Err("Mock input failure".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {}
+            )
+            .is_err());
+            assert_eq!(
+                Events,
+                if FailDown {
+                    vec![true, false]
+                } else {
+                    vec![true, false, false]
+                }
+            );
+        }
+    }
+    #[test]
+    fn CancelledHoldReleasesWithoutWaitingForItsDeadline() {
+        let Gate = std::sync::Arc::new(crate::Gate::New(0));
+        let Other = Gate.clone();
+        let Worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Other.Cancel();
+        });
+        let Started = std::time::Instant::now();
+        let mut Events = vec![];
+        WithRelease(
+            |Down| {
+                Events.push(Down);
+                Ok(())
+            },
+            || {
+                assert!(!Gate.Wait(0, std::time::Duration::from_secs(60)));
+            },
+        )
+        .unwrap();
+        Worker.join().unwrap();
+        assert_eq!(Events, vec![true, false]);
+        assert!(Started.elapsed() < std::time::Duration::from_secs(1));
+    }
     #[test]
     fn FollowCursorNeverInjectsMovement() {
         unsafe {

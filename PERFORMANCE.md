@@ -26,3 +26,9 @@ Synthesized packets are tagged and excluded from hotkey and recording handling. 
 - Native GUI tests render both views offscreen and verify profile retention, hotkey activation, interval disabling, effective double-click rates, and stop conditions.
 
 These checks exercise scheduling and emitted-input accounting, not Minecraft's input processing. A future in-game comparison should hold game settings, scene, target CPS, and background activity constant and compare frame times with PulseClick stopped and active. A game-specific improvement remains unverified.
+
+## Timing models and tester in 1.8
+
+The additional generators perform bounded work with no per-click allocation, background sampling thread or busy wait. Drift uses a wall-clock timescale. Personal rhythm indexes stored blocks in constant time, without scanning the recording on each click. Nonzero holds use the existing cancellation condition variable and can overshoot their requested duration under OS scheduling load. Late click deadlines follow the existing skip-ahead policy rather than sending a catch-up burst.
+
+The tester updates summary statistics every 100 ms only during an explicitly started run. Percentiles sort a copy of at most 10000 intervals; the window's lifetime is separate from the click engine and its activation hotkeys are suspended. Comparison runs only when requested. Opening it stops clicking. Timing statistics are local message-arrival measurements, not device timestamps or in-game CPS measurements.

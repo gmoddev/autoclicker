@@ -40,9 +40,39 @@ Use **Show advanced** at the bottom for random CPS, a configurable speed ramp, s
 
 **Random CPS** samples a new rate between your minimum and maximum for each click. It takes priority over the fixed interval. **Ramp up** starts at the configured CPS and reaches the target rate over the chosen duration. Each activation starts a fresh ramp.
 
-With **Random CPS** enabled, use **Timing pattern** in the Advanced sidebar to choose **Independent randomness** or **Correlated variation**. Correlated variation blends each new sample with the preceding sample. **Timing smoothness** accepts 0–95%; higher values make changes more gradual and concentrate rates closer to the midpoint. The default is 80%, and 0% matches independent randomness. Min/Max remain the target bounds, while ramp-up can start below them. These settings are saved per profile and stay active when Advanced is hidden.
+With **Random CPS** enabled, use **Timing pattern** in the Advanced sidebar:
+
+| Pattern | Behavior |
+| --- | --- |
+| Independent randomness | A fresh uniform CPS sample for each click. |
+| Correlated variation | Blends successive samples. Timing smoothness controls the blend. |
+| Bell-shaped variation | Most intervals stay near the midpoint, with configurable jitter. |
+| Drift and jitter | Separate short-term variation and gradual drift with a timescale in milliseconds. |
+| Motor timing | Adds successive motor-delay differences to drift and jitter. |
+| Personal rhythm | Resamples short sequences of your recorded intervals and hold durations. |
+
+**Timing smoothness** applies only to Correlated variation and accepts 0–95%. Its default is 80%; 0% matches independent randomness. Open **Rhythm settings / Tester** for the other pattern controls, optional session slowdown, and minimum/maximum button hold duration. A hold range of 0–0 ms preserves immediate down/up clicks. Holds are capped at 200 ms and 80% of the current interval so the button releases before the next click. Cancellation interrupts the hold and attempts button release, including if Windows reports an input failure.
+
+Min/Max remain target bounds after ramp-up. Slowdown reduces speed over the configured duration, subject to those bounds; 0% disables it. Personal rhythm uses recorded timing directly. Choosing **Use personal rhythm** sets the rate bounds from the training run and disables ramp-up. These settings save per profile and stay active when Advanced is hidden. Recorded playback retains its original timing.
 
 The pattern option is informed by multilingual tapping research, but it is a synthetic timing model rather than measured human clicking. See [research, sources and configuration variables](docs/TimingResearch.md).
+
+## Clicking tester
+
+Open **Show advanced > Rhythm settings / Tester**. Opening the tester stops the clicker and suspends its activation hotkeys until the tester closes.
+
+<p align="center">
+  <img src="docs/images/ClickingTester.png" alt="PulseClick clicking tester with an empty test pad, separate training and validation controls, and rhythm settings" width="704">
+</p>
+
+1. Select **Record training** and click inside the pad at your comfortable pace. Select **Finish run**, or let the 30-second run finish.
+2. Select **Record validation** and record a separate run. Each run needs at least 20 completed intervals, which requires 21 completed clicks.
+3. Use **Compare runs** to compare generated personal intervals with the separate validation run.
+4. Select **Use personal rhythm** to apply the recordings, or **Save settings** to keep settings and recordings without changing the selected pattern. **Close** discards this window's changes.
+
+The tester shows measured CPS, interval count, mean interval, coefficient of variation, P50/P95 interval, lag-one correlation, and mean button hold time. It measures Windows message arrival with a monotonic clock, so message delivery and scheduling can affect the results. The initial click establishes the starting timestamp and is not an interval. F12, focus loss, lock, or sleep stops a run.
+
+Only left clicks inside the pad are measured. No cursor positions, keyboard text, or other-application input are recorded by the tester. Saved training and validation runs stay in your local profile. **Clear recordings** removes both draft runs; select **Save settings** to keep that removal. Validation samples are never used to generate clicking. The comparison reports an empirical interval-distribution KS distance, without a significance test or a human-equivalence score. It does not measure game-registered CPS.
 
 CPS counts individual clicks in both click modes. Double-click mode groups consecutive clicks into pairs for the repeat counter. Three double-click cycles produce six clicks. The live CPS display measures emitted input; the application receiving it may register a different rate.
 
@@ -73,6 +103,8 @@ Profiles and preferences are stored in `%LOCALAPPDATA%\PulseClick`. Installed pr
 Version 1.6 reads existing profiles and saves an extended format. Before converting an older file, it keeps a `profiles-v1-backup.txt` copy in that folder. Older versions cannot read the new format.
 
 Version 1.7 adds profile format 3 for timing pattern and smoothness. Version 1 and 2 profiles migrate with independent timing preserved; format 2 receives a `profiles-v2-backup.txt` copy before conversion.
+
+Version 1.8 saves rhythm settings and both local tester runs in profile format 4. Formats 1–3 remain readable, with a versioned backup before conversion. Older app versions cannot read format 4. Existing profiles keep their timing mode, immediate button release, and no session slowdown.
 
 ## Performance
 

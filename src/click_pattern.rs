@@ -7,6 +7,22 @@ pub enum TimingPattern {
     #[default]
     Independent = 0,
     Correlated = 1,
+    Bell = 2,
+    Drift = 3,
+    Motor = 4,
+    Personal = 5,
+}
+impl TimingPattern {
+    pub fn FromIndex(I: usize) -> Self {
+        match I {
+            1 => Self::Correlated,
+            2 => Self::Bell,
+            3 => Self::Drift,
+            4 => Self::Motor,
+            5 => Self::Personal,
+            _ => Self::Independent,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -16,6 +32,12 @@ pub struct PatternSampler {
 impl PatternSampler {
     pub fn Next(&mut self, Pattern: TimingPattern, Memory: f64, Seed: &mut u64) -> f64 {
         let Innovation = RandomUnit(Seed);
+        if !matches!(
+            Pattern,
+            TimingPattern::Independent | TimingPattern::Correlated
+        ) {
+            return 0.5;
+        }
         if Pattern == TimingPattern::Independent {
             return Innovation;
         }

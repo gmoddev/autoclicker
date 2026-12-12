@@ -41,7 +41,7 @@ Under **Show advanced**, enable **Random CPS** and use the controls below Profil
 
 | Configuration variable | UI | Values and default |
 | --- | --- | --- |
-| `TimingPattern` | Timing pattern | `Independent = 0` (default), `Correlated = 1` |
+| `TimingPattern` | Timing pattern | `Independent = 0` (default), `Correlated = 1`, `Bell = 2`, `Drift = 3`, `Motor = 4`, `Personal = 5` |
 | `TimingMemory` | Timing smoothness (%) | Internal fraction `0.0–0.95`; UI `0–95`; default `0.8` / 80% |
 
 Independent mode retains the existing fresh uniform CPS sample for each click. Correlated mode uses a bounded exponential filter:
@@ -59,13 +59,49 @@ The filter and the 80% default are engineering choices, not parameters estimated
 
 ## Behavior and compatibility
 
-- Pattern settings take effect only when Random CPS is enabled. Fixed intervals remain unchanged.
+- Pattern selection takes effect only when Random CPS is enabled. Optional hold duration and session slowdown also apply to fixed intervals.
 - The target stays within Min/Max CPS. If Ramp up is enabled, its configured start CPS and duration still control the approach to that target.
 - CPS continues to count individual clicks in double-click mode.
 - Recorded playback keeps its recorded delays; it is not resampled.
 - Every new clicking session gets fresh pattern state. Held release, F12, duration, focus-loss, lock and sleep cancellation keep the same behavior.
-- Sampling uses constant memory and constant work per click, with no additional timer, background thread, allocation, or polling loop.
-- Profiles save both variables in format 3. Formats 1 and 2 load with independent timing and 80% stored smoothness. Before conversion, the original file is copied to `profiles-v1-backup.txt` or `profiles-v2-backup.txt` without replacing an existing backup. Older app versions cannot read format 3.
+- Sampling uses constant work and constant additional state per click, with no per-click allocation or polling loop. Personal recordings occupy bounded profile storage. Nonzero holds split down/up input and use the existing cancellable condition-variable wait.
+- Profiles now save format 4, with the rhythm configuration in a hexadecimal JSON line per profile. Formats 1–3 remain readable. Formats 1 and 2 load with independent timing and 80% stored smoothness; format 3 retains its pattern. Before conversion, the original file is copied to the matching `profiles-v1-backup.txt`, `profiles-v2-backup.txt`, or `profiles-v3-backup.txt` without replacing an existing backup. Older app versions cannot read format 4.
+
+## Version 1.8: additional patterns and local measurement
+
+Further searches used Japanese `タッピング Wing モデル`, Chinese `敲击 计时 运动延迟`, and German `Block-Bootstrap Zeitreihen` alongside the existing signal-processing references. Relevant additional sources:
+
+| Original title and source | Finding and applicability |
+| --- | --- |
+| Wing and Kristofferson, [Response delays and the timing of discrete motor responses](https://link.springer.com/content/pdf/10.3758/BF03198607.pdf) | The original two-process account expresses an interval as a clock interval plus the difference between consecutive motor delays. Independent motor delays can yield negative lag-one covariance. This supports offering a different dependence structure, rather than assuming every human sequence has positive correlation. It does not calibrate rapid mouse clicking. |
+| Japanese doctoral thesis, [周期的なリズム拍タッピングが裏拍動作のタイミング生成に与える影響](https://tohoku.repo.nii.ac.jp/record/69852/files/140924-Uchino-3305-1.pdf), figure 40 | The thesis discusses the Wing-Kristofferson model for on-beat tapping and compares other phase and coordination models. This is Japanese research context, not independent validation of PulseClick or its defaults. |
+| German Deutsche Aktuarvereinigung, [Regulierung und Validierung von KI-Modellen](https://aktuar.de/content/PDF/Fachwissen/2024-02-26_DAV-Ergebnisbericht_Regulierung_und_Validierung_von_KI-Modellen.pdf), section 8.2.4, p. 59 | The technical report distinguishes independent resampling from block resampling for time series with dependence and references R's `tsboot`. This cross-checks using consecutive observations together. Its application is actuarial validation, not motor behavior. |
+
+The additional implementations are deliberately explicit:
+
+- **Bell:** `BaseInterval * (1 + JitterPercent/100 * Z)`. `Z` is the sum of twelve independent uniform draws minus six, a bounded unit-variance bell approximation, not an exact Gaussian.
+- **Drift:** `A = exp(-ElapsedDeltaMs / DriftTimescaleMs)` and `Drift = A*Drift + sqrt(1-A*A)*Z`. Independent jitter and drift have separate amplitudes. The time constant uses actual elapsed time between samples; the process begins at zero rather than stationary initialization.
+- **Motor:** adds `MotorNow - MotorPrevious` to the drift/jitter interval, with independent bell samples scaled by `MotorVariationMs`. With drift and jitter disabled and no clipping, this component has lag-one correlation -0.5. Combining it with drift, bounds, ramp and slowdown changes that result. This is inspired by the two-process equation, without fitting or claiming its behavioral assumptions hold for a player.
+- **Personal:** samples circular blocks of up to eight consecutive training interval/hold pairs, with random starting indices. Circular wrapping gives every stored sample equal inclusion probability. Block joins and wrapping introduce artificial transitions. Eight is an engineering choice, not a statistically estimated block length. No validation sample enters the generator, and no mean-rate normalization is applied.
+- **Slowdown:** divides the interval by `1 - SlowdownPercent/100 * min(Elapsed/SlowdownSeconds, 1)`. It is a configurable speed curve, not inferred physiological fatigue. Bounds can limit the resulting slowdown.
+- **Hold:** uses a uniform configured range, or the paired training hold in Personal mode. The result is limited to 200 ms and 80% of the interval. Zero uses the existing batched down/up path. Nonzero holds attempt up on completion, cancellation, delivery failure and unwind; a failed up is attempted once more. Windows may still reject injected input.
+
+| Profile `Rhythm` variable | Range | Default |
+| --- | --- | --- |
+| `JitterPercent` | 0–50 | 5 |
+| `DriftPercent` | 0–50 | 3 |
+| `DriftTimescaleMs` | 50–60000 | 3000 |
+| `MotorVariationMs` | 0–100 | 2 |
+| `HoldMinMs`, `HoldMaxMs` | 0–200, ordered | 0, 0 |
+| `SlowdownPercent` | 0–80 | 0, disabled |
+| `SlowdownSeconds` | 1–86400 | 120 |
+| `Training`, `Validation` | Separate arrays of `[IntervalMs, HoldMs]`, at most 10000 pairs each | Empty |
+
+Only the relevant fields affect each mode. Bell uses jitter; Drift uses jitter, drift and timescale; Motor adds motor variation; Personal uses training pairs. Configured holds and slowdown are optional overlays. In Personal mode, recorded holds take precedence over the hold range. Independent and Correlated keep their existing sampling algorithms. All modes respect the absolute 1 ms minimum interval. CPS bounds apply after ramp-up; recording playback is unchanged.
+
+The tester records only explicitly started, window-local left-click runs. A run lasts up to 30 seconds and finishes on F12, focus loss, session lock or sleep. Completed down-to-down intervals and the second click's down-to-up duration are timestamped with `Instant`, a monotonic clock. These are application-message observations, not hardware timestamps. Message-queue delays, mouse characteristics and system load remain measurement limitations. Initial and incomplete clicks do not count as intervals.
+
+The comparison generates 1000 personal intervals with a fixed seed and compares their empirical CDF with the held-out validation run using a two-sample KS distance. It does not compute a p-value because serial dependence violates the usual independent-sample assumptions. It checks the interval distribution only, not hold distributions, full serial structure, reaction to stimuli, fatigue, detection, or human equivalence. At least 20 intervals per run is a usability minimum, not evidence of statistical adequacy. Runs can differ naturally across tasks and days. No personal human dataset or in-game validation was collected during development.
 
 ## Verification
 

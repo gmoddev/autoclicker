@@ -1,14 +1,14 @@
-PulseClick 1.7 adds a configurable timing pattern for random CPS.
+PulseClick 1.8 adds timing models and a local clicking tester.
 
-- Enable Random CPS and choose Independent randomness or Correlated variation in the Advanced sidebar.
-- Set Timing smoothness from 0–95%. Correlated variation blends successive samples while respecting the target CPS bounds. Higher values produce more gradual changes and a narrower spread around the midpoint.
-- Pattern settings are saved per profile and remain active when Advanced is hidden. Existing profiles retain independent randomness.
-- Every activation starts a fresh pattern. Ramp, held activation, duration and focus protection keep their existing behavior. Recording playback keeps its recorded timing.
-- The new controls fit in the existing window without reducing button sizes.
-- Added multilingual research notes across Japanese, Chinese, German, Russian, English and Spanish material, plus a Portuguese catalog reference. Mathematical results, engineering accounts and behavioral evidence are distinguished. The filter is an engineering choice rather than a validated human clicking model.
-- Profile format 3 reads older formats and keeps a backup before converting them.
+- Choose Bell-shaped variation, Drift and jitter, Motor timing, or Personal rhythm alongside the existing Independent and Correlated modes.
+- Open Show advanced > Rhythm settings / Tester to configure jitter, drift, its timescale, motor variation, hold durations and optional session slowdown.
+- Measure your clicking in a dedicated pad. The tester reports CPS, interval count, mean interval, variation, P50/P95, lag-one correlation and mean hold time.
+- Record separate training and validation runs, compare their interval distributions, and apply Personal rhythm. Generation uses short sequences from training only. Recordings stay local and save only when requested.
+- Opening the tester stops clicking and suspends activation hotkeys. F12, focus loss, lock and sleep finish a recording run. Closing the tester discards its draft changes.
+- Nonzero button holds release on cancellation and attempt release after input delivery errors. Holds are capped below the click interval. Existing profiles retain immediate down/up clicks and no session slowdown.
+- Profile format 4 retains older settings and creates a versioned backup before migration. New settings remain active when Advanced is hidden. Recording playback keeps its original timing.
 
-Validated with 49 offline tests, including bounded sampling, sequence correlation, zero-smoothness equivalence, session reset, CPS bounds, ramp composition, profile migration and native UI persistence. No in-game or human-equivalence validation was performed.
+Validated with 60 offline tests covering pattern bounds, serial dependence, held-out data separation, slowdown, measurement calculations, hold release and cancellation, profile migration, native controls, installer behavior and update verification. No in-game or human-equivalence validation was performed. The tester's comparison checks interval distributions, not anti-cheat effectiveness or a claim that generated input is human.
 
 Read the [research and configuration notes](https://github.com/gmoddev/autoclicker/blob/main/docs/TimingResearch.md).
 

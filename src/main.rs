@@ -3,6 +3,8 @@
 
 mod appearance;
 mod click_pattern;
+mod rhythm;
+mod tester;
 use click_pattern::{PatternSampler, TimingPattern};
 mod hooks;
 mod lifecycle;
@@ -26,6 +28,8 @@ use std::{
 };
 #[cfg(test)]
 static TEXT_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static UI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq)]
 struct RecordedClick {
@@ -37,6 +41,7 @@ struct RecordedClick {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Profile {
+    Rhythm: rhythm::Options,
     Name: String,
     Hours: u64,
     Minutes: u64,
@@ -67,6 +72,7 @@ struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            Rhythm: rhythm::Options::default(),
             Name: "Default".into(),
             Hours: 0,
             Minutes: 0,
@@ -105,6 +111,12 @@ impl Profile {
             .checked_add(self.Millis)
     }
     fn Validate(&self) -> Result<(), String> {
+        self.Rhythm.Validate()?;
+        if self.TimingPattern == TimingPattern::Personal
+            && (self.Rhythm.Training.len() < 20 || self.Rhythm.Validation.len() < 20)
+        {
+            return Err("Personal rhythm needs separate training and validation runs with at least 20 intervals each.".into());
+        }
         if !self.TimingMemory.is_finite() || !(0.0..=0.95).contains(&self.TimingMemory) {
             return Err("Timing smoothness must be between 0 and 95 percent.".into());
         }
@@ -166,7 +178,7 @@ impl Profile {
 }
 
 fn Encode(Profiles: &[Profile], Selected: usize) -> String {
-    let mut Text = format!("PulseClick 3\nselected {Selected}\n");
+    let mut Text = format!("PulseClick 4\nselected {Selected}\n");
     for P in Profiles {
         let Name = P
             .Name
@@ -212,6 +224,7 @@ fn Encode(Profiles: &[Profile], Selected: usize) -> String {
                 C.DelayMs, C.X, C.Y, C.Button
             ));
         }
+        Text.push_str(&format!("rhythm {}\n", Hex(&P.Rhythm.Encode())));
     }
     Text
 }
@@ -241,7 +254,7 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     let Version = Lines.next();
     if !matches!(
         Version,
-        Some("PulseClick 1" | "PulseClick 2" | "PulseClick 3")
+        Some("PulseClick 1" | "PulseClick 2" | "PulseClick 3" | "PulseClick 4")
     ) {
         return Err(ParseError());
     }
@@ -255,7 +268,7 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
         let F: Vec<_> = Line.split_whitespace().collect();
         if F.first() == Some(&"profile")
             && F.len()
-                == if Version == Some("PulseClick 3") {
+                == if matches!(Version, Some("PulseClick 3" | "PulseClick 4")) {
                     26
                 } else if Version == Some("PulseClick 2") {
                     24
@@ -279,6 +292,7 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
             };
             let D = |I: usize| F[I].parse::<f64>().map_err(|_| ParseError());
             let P = Profile {
+                Rhythm: rhythm::Options::default(),
                 Name: String::from_utf8(NameBytes).map_err(|_| ParseError())?,
                 Hours: N(2)?,
                 Minutes: N(3)?,
@@ -301,6 +315,10 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
                     match F[24] {
                         "0" => TimingPattern::Independent,
                         "1" => TimingPattern::Correlated,
+                        "2" => TimingPattern::Bell,
+                        "3" => TimingPattern::Drift,
+                        "4" => TimingPattern::Motor,
+                        "5" => TimingPattern::Personal,
                         _ => return Err(ParseError()),
                     }
                 } else {
@@ -326,8 +344,13 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
                 },
                 Recording: vec![],
             };
-            P.Validate()?;
+            if P.TimingPattern != TimingPattern::Personal {
+                P.Validate()?;
+            }
             Profiles.push(P);
+        } else if F.first() == Some(&"rhythm") && F.len() == 2 && Version == Some("PulseClick 4") {
+            let P = Profiles.last_mut().ok_or_else(ParseError)?;
+            P.Rhythm = rhythm::Options::Decode(&Unhex(F[1]).ok_or_else(ParseError)?)?;
         } else if F.first() == Some(&"click") && F.len() == 5 {
             let P = Profiles.last_mut().ok_or_else(ParseError)?;
             let C = RecordedClick {
@@ -350,6 +373,9 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     if Profiles.is_empty() || Selected >= Profiles.len() {
         return Err(ParseError());
     }
+    for P in &Profiles {
+        P.Validate()?;
+    }
     Ok((Profiles, Selected))
 }
 fn DataPath() -> PathBuf {
@@ -364,6 +390,7 @@ fn Save(Profiles: &[Profile], Selected: usize) -> Result<(), String> {
         .and_then(|T| match T.lines().next() {
             Some("PulseClick 1") => Some(1),
             Some("PulseClick 2") => Some(2),
+            Some("PulseClick 3") => Some(3),
             _ => None,
         });
     if let Some(Version) = Previous {
@@ -666,6 +693,18 @@ fn RunJobControlled<
     Gate: &Gate,
     Tx: &mpsc::Sender<EngineEvent>,
     mut Click: F,
+    Allows: A,
+) {
+    RunJobCore(Job, Gate, Tx, |B, P, _| Click(B, P), Allows);
+}
+fn RunJobCore<
+    F: FnMut(usize, Option<(i32, i32)>, Duration) -> Result<(), String>,
+    A: FnMut() -> bool,
+>(
+    Job: &Job,
+    Gate: &Gate,
+    Tx: &mpsc::Sender<EngineEvent>,
+    mut Click: F,
     mut Allows: A,
 ) {
     let P = &Job.Profile;
@@ -704,6 +743,7 @@ fn RunJobControlled<
     let mut RateClicks = 0u64;
     let mut LastProgress = Started;
     let mut PatternState = PatternSampler::default();
+    let mut RhythmState = rhythm::State::default();
     'Run: loop {
         if !Gate.Current(Job.Epoch) || StopAt.is_some_and(|At| Instant::now() >= At) || !Allows() {
             break;
@@ -728,7 +768,7 @@ fn RunJobControlled<
                 {
                     break 'Run;
                 }
-                if let Err(Error) = Click(C.Button, Some((C.X, C.Y))) {
+                if let Err(Error) = Click(C.Button, Some((C.X, C.Y)), Duration::ZERO) {
                     Fail = Some(Error);
                     break 'Run;
                 }
@@ -751,18 +791,21 @@ fn RunJobControlled<
                 // CPS is individual down/up click pairs, including in double mode.
                 // Keep absolute deadlines so input delivery time does not accumulate.
                 let Now = Instant::now();
-                Deadline = timing::NextDeadline(
-                    Deadline,
-                    Now,
-                    P.Delay(
-                        Now.duration_since(Started).as_secs_f64(),
-                        if P.Random {
-                            PatternState.Next(P.TimingPattern, P.TimingMemory, &mut Seed)
-                        } else {
-                            0.5
-                        },
-                    ),
+                let Base = P.Delay(
+                    Now.duration_since(Started).as_secs_f64(),
+                    if P.Random {
+                        PatternState.Next(P.TimingPattern, P.TimingMemory, &mut Seed)
+                    } else {
+                        0.5
+                    },
                 );
+                let (Period, Hold) = RhythmState.Delay(
+                    P,
+                    Base,
+                    Now.duration_since(Started).as_secs_f64(),
+                    &mut Seed,
+                );
+                Deadline = timing::NextDeadline(Deadline, Now, Period);
                 if let Some(At) = StopAt {
                     Deadline = Deadline.min(At);
                 }
@@ -782,7 +825,14 @@ fn RunJobControlled<
                 {
                     break 'Run;
                 }
-                if let Err(Error) = Click(P.Button, if P.Fixed { Some((P.X, P.Y)) } else { None }) {
+                let Hold = StopAt.map_or(Hold, |At| {
+                    Hold.min(At.saturating_duration_since(Instant::now()))
+                });
+                if let Err(Error) = Click(
+                    P.Button,
+                    if P.Fixed { Some((P.X, P.Y)) } else { None },
+                    Hold,
+                ) {
                     Fail = Some(Error);
                     break 'Run;
                 }
@@ -873,6 +923,7 @@ const STATS: i32 = 142;
 const STOP_KIND: i32 = 143;
 const TIMING_PATTERN: i32 = 144;
 const TIMING_MEMORY: i32 = 145;
+const TESTER: i32 = 146;
 
 struct App {
     PendingPlayback: bool,
@@ -1121,7 +1172,14 @@ impl App {
         self.Label("Lock and sleep always stop.", 564, 488, 250);
         self.Label("Timing pattern", 564, 530, 250);
         self.Combo(
-            &["Independent randomness", "Correlated variation"],
+            &[
+                "Independent randomness",
+                "Correlated variation",
+                "Bell-shaped variation",
+                "Drift and jitter",
+                "Motor timing",
+                "Personal rhythm",
+            ],
             TIMING_PATTERN,
             564,
             556,
@@ -1129,6 +1187,7 @@ impl App {
         );
         self.Label("Timing smoothness (%)", 564, 594, 250);
         self.Edit("80", TIMING_MEMORY, 564, 618, 250);
+        self.Button("Rhythm settings / Tester", TESTER, 564, 650, 250);
         self.Button("Show advanced", VIEW, 20, 752, 794);
     }
     unsafe fn FillApplications(&self) {
@@ -1229,10 +1288,13 @@ impl App {
         if self.Checked(RANDOM) {
             Active.push(format!(
                 "{} {}–{} CPS",
-                if self.Selection(TIMING_PATTERN) == 1 {
-                    "correlated"
-                } else {
-                    "random"
+                match self.Selection(TIMING_PATTERN) {
+                    1 => "correlated",
+                    2 => "bell-shaped",
+                    3 => "drift and jitter",
+                    4 => "motor timing",
+                    5 => "personal rhythm",
+                    _ => "random",
                 },
                 self.Get(MINCPS),
                 self.Get(MAXCPS)
@@ -1260,6 +1322,16 @@ impl App {
         if !self.Recorded.is_empty() {
             Active.push(format!("{} recorded clicks saved", self.Recorded.len()));
         }
+        let Rhythm = &self.Profiles[self.Selected].Rhythm;
+        if Rhythm.HoldMaxMs > 0.0 {
+            Active.push(format!("hold {}–{} ms", Rhythm.HoldMinMs, Rhythm.HoldMaxMs));
+        }
+        if Rhythm.SlowdownPercent > 0.0 {
+            Active.push(format!(
+                "slowdown {}% / {} s",
+                Rhythm.SlowdownPercent, Rhythm.SlowdownSeconds
+            ));
+        }
         self.Set(
             ADVANCED_SUMMARY,
             &if Active.is_empty() {
@@ -1282,6 +1354,7 @@ impl App {
                 .map_err(|_| "Enter valid numbers for CPS and ramp duration.".to_string())
         };
         let P = Profile {
+            Rhythm: self.Profiles[self.Selected].Rhythm.clone(),
             Name: self.Get(NAME).trim().into(),
             Hours: U(HOUR)?,
             Minutes: U(MINUTE)?,
@@ -1332,11 +1405,7 @@ impl App {
             Keys: self.Keys.clone(),
             Held: self.Selection(MODE) == 1,
             Random: self.Checked(RANDOM),
-            TimingPattern: if self.Selection(TIMING_PATTERN) == 1 {
-                TimingPattern::Correlated
-            } else {
-                TimingPattern::Independent
-            },
+            TimingPattern: TimingPattern::FromIndex(self.Selection(TIMING_PATTERN)),
             TimingMemory: D(TIMING_MEMORY)? / 100.0,
             MinCps: D(MINCPS)?,
             MaxCps: D(MAXCPS)?,
@@ -1594,6 +1663,15 @@ impl App {
     }
     unsafe fn Command(&mut self, Id: i32, Notification: usize) {
         match Id {
+            TESTER => {
+                self.Stop("Clicking tester opened. Clicking is stopped.");
+                self.Armed = false;
+                if let Err(E) =
+                    tester::Open(self.Window, self.Profiles[self.Selected].Rhythm.clone())
+                {
+                    self.Status(&E);
+                }
+            }
             SETTINGS => {
                 if let Err(E) = setup::Open(self.Window as _, setup::Mode::Preferences) {
                     self.Status(&E);
@@ -1766,6 +1844,39 @@ impl App {
         }
     }
     unsafe fn Tick(&mut self) {
+        if tester::JustClosed() {
+            self.IgnoreInputsBefore = Instant::now();
+            self.Armed = false;
+            if !safety::Blocked() {
+                self.Ready();
+            }
+        }
+        if let Some((Options, Personal)) = tester::Take() {
+            self.Profiles[self.Selected].Rhythm = Options;
+            if Personal {
+                self.Select(TIMING_PATTERN, 5);
+                self.SetCheck(RANDOM, true);
+                let S = &self.Profiles[self.Selected].Rhythm.Training;
+                let Min = S
+                    .iter()
+                    .map(|S| 1000.0 / S.IntervalMs)
+                    .fold(1000.0, f64::min);
+                let Max = S.iter().map(|S| 1000.0 / S.IntervalMs).fold(0.01, f64::max);
+                self.Set(MINCPS, &Min.to_string());
+                self.Set(MAXCPS, &Max.to_string());
+                self.SetCheck(RAMP, false);
+            } else if self.Selection(TIMING_PATTERN) == 5
+                && (self.Profiles[self.Selected].Rhythm.Training.len() < 20
+                    || self.Profiles[self.Selected].Rhythm.Validation.len() < 20)
+            {
+                self.Select(TIMING_PATTERN, 0);
+            }
+            self.UpdateEnabled();
+            self.Armed = false;
+            if !self.LoadFailed && self.Store() {
+                self.Persist();
+            }
+        }
         INPUT_PENDING.store(false, std::sync::atomic::Ordering::Release);
         let Revision = safety::Revision();
         if Revision != self.SafetyRevision {
@@ -1802,6 +1913,12 @@ impl App {
             }
         }
         while let Ok(E) = self.Input.try_recv() {
+            if tester::IsOpen() {
+                if E.Key == 123 && E.Down {
+                    tester::Stop();
+                }
+                continue;
+            }
             if E.At < self.IgnoreInputsBefore {
                 continue;
             }
@@ -2261,9 +2378,26 @@ unsafe fn MainWindow() {
     let WorkerGate = Gate.clone();
     let Worker = thread::spawn(move || {
         while let Ok(Job) = JobRx.recv() {
-            RunJob(&Job, &WorkerGate, &EngineTx, |B, P| unsafe {
-                SendClick(B, P)
-            });
+            let Result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                RunJobCore(
+                    &Job,
+                    &WorkerGate,
+                    &EngineTx,
+                    |B, P, H| unsafe { SendHeldClick(B, P, H, &WorkerGate, Job.Epoch) },
+                    safety::CanClick,
+                )
+            }));
+            if Result.is_err() {
+                lifecycle::Log(
+                    "[PulseClick:Engine] The click worker encountered an unexpected error.",
+                );
+                let _ = EngineTx.send(EngineEvent::Failed(
+                    Job.Epoch,
+                    "Clicking stopped after an unexpected worker error. Start again when ready."
+                        .into(),
+                ));
+                NotifyInput();
+            }
         }
     });
     let Instance = GetModuleHandleW(std::ptr::null());
@@ -2497,6 +2631,22 @@ mod tests {
         P.Random = true;
         P.TimingPattern = TimingPattern::Correlated;
         P.TimingMemory = 0.65;
+        P.Rhythm.HoldMinMs = 12.0;
+        P.Rhythm.HoldMaxMs = 24.0;
+        P.Rhythm.Training = vec![
+            rhythm::Sample {
+                IntervalMs: 100.0,
+                HoldMs: 20.0
+            };
+            25
+        ];
+        P.Rhythm.Validation = vec![
+            rhythm::Sample {
+                IntervalMs: 105.0,
+                HoldMs: 22.0
+            };
+            25
+        ];
         P.Ramp = true;
         P.DurationSeconds = 60;
         P.FocusEnabled = true;
@@ -2509,6 +2659,45 @@ mod tests {
             Button: 2,
         });
         assert_eq!(Decode(&Encode(&[P.clone()], 0)).unwrap(), (vec![P], 0));
+    }
+    #[test]
+    fn PersonalProfilesRoundTripAndVersionThreeKeepsItsTiming() {
+        let mut P = Profile {
+            Random: true,
+            TimingPattern: TimingPattern::Personal,
+            ..Profile::default()
+        };
+        P.Rhythm.Training = vec![
+            rhythm::Sample {
+                IntervalMs: 95.0,
+                HoldMs: 18.0
+            };
+            25
+        ];
+        P.Rhythm.Validation = vec![
+            rhythm::Sample {
+                IntervalMs: 105.0,
+                HoldMs: 22.0
+            };
+            25
+        ];
+        assert_eq!(Decode(&Encode(&[P.clone()], 0)).unwrap().0[0], P);
+        P.TimingPattern = TimingPattern::Correlated;
+        P.TimingMemory = 0.7;
+        let Legacy = Encode(&[P.clone()], 0)
+            .lines()
+            .filter(|L| !L.starts_with("rhythm "))
+            .map(|L| {
+                if L == "PulseClick 4" {
+                    "PulseClick 3"
+                } else {
+                    L
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        P.Rhythm = rhythm::Options::default();
+        assert_eq!(Decode(&Legacy).unwrap().0[0], P);
     }
     #[test]
     fn RejectCorruptProfile() {
@@ -2524,8 +2713,9 @@ mod tests {
         let Encoded = Encode(&[Original.clone()], 0);
         let Legacy = Encoded
             .lines()
+            .filter(|L| !L.starts_with("rhythm "))
             .map(|L| {
-                if L == "PulseClick 3" {
+                if L == "PulseClick 4" {
                     "PulseClick 1".into()
                 } else if L.starts_with("profile ") {
                     L.split_whitespace().take(20).collect::<Vec<_>>().join(" ")
@@ -2674,8 +2864,9 @@ mod tests {
         let Encoded = Encode(&[Original.clone()], 0);
         let Legacy = Encoded
             .lines()
+            .filter(|L| !L.starts_with("rhythm "))
             .map(|L| {
-                if L == "PulseClick 3" {
+                if L == "PulseClick 4" {
                     "PulseClick 2".into()
                 } else if L.starts_with("profile ") {
                     L.split_whitespace().take(24).collect::<Vec<_>>().join(" ")
@@ -3095,6 +3286,7 @@ mod tests {
     }
     #[test]
     fn NativeControlsAndHeldFlow() {
+        let _Guard = UI_TEST_LOCK.lock().unwrap_or_else(|P| P.into_inner());
         unsafe {
             // Exercise real HWND controls and the event loop logic without showing a window,
             // installing global hooks, writing profiles, or injecting any real input.
