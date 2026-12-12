@@ -465,9 +465,16 @@ fn Shortcut(Link: &Path, Exe: &Path) -> Result<(), String> {
 pub fn Install(P: Preferences, Scope: Scope) -> Result<PathBuf, String> {
     let Source = std::env::current_exe().map_err(|E| E.to_string())?;
     let Target = InstallDirectoryFor(Scope)?.join("PulseClick.exe");
-    InstallImage(&Source, &Target)?;
-    P.Save(&Target)?;
-    RegisterInstallation(&Target, env!("CARGO_PKG_VERSION"))?;
+    InstallImage(&Source, &Target).map_err(|E| {
+        format!(
+            "Could not install the application in {}: {E}",
+            Target.parent().unwrap().display()
+        )
+    })?;
+    P.Save(&Target)
+        .map_err(|E| format!("Could not save your installation choices: {E}"))?;
+    RegisterInstallation(&Target, env!("CARGO_PKG_VERSION"))
+        .map_err(|E| format!("Could not register the installation: {E}"))?;
     if let Err(E) = StartMenuLinkFor(Scope).and_then(|Link| Shortcut(&Link, &Target)) {
         Log(&format!("[PulseClick:Setup] {E}"));
     }
@@ -537,6 +544,57 @@ pub fn Elevate(Exe: &Path, Arguments: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+pub struct ElevatedProcess(HANDLE);
+impl ElevatedProcess {
+    #[cfg(test)]
+    pub fn TrackProcess(Pid: u32) -> Result<Self, String> {
+        let Handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                Pid,
+            )
+        };
+        if Handle.is_null() {
+            Err("Could not track the test worker.".into())
+        } else {
+            Ok(Self(Handle))
+        }
+    }
+    pub fn Finished(&self) -> Result<bool, String> {
+        match unsafe { WaitForSingleObject(self.0, 0) } {
+            0 => Ok(true),
+            258 => Ok(false),
+            _ => Err("Windows could not read the installer process status.".into()),
+        }
+    }
+}
+impl Drop for ElevatedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+pub fn ElevateTracked(Exe: &Path, Arguments: &str) -> Result<ElevatedProcess, String> {
+    use windows_sys::Win32::UI::Shell::*;
+    let Verb = Wide("runas");
+    let File = Wide(&Exe.to_string_lossy());
+    let Args = Wide(Arguments);
+    let mut Info: SHELLEXECUTEINFOW = unsafe { zeroed() };
+    Info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    Info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    Info.lpVerb = Verb.as_ptr();
+    Info.lpFile = File.as_ptr();
+    Info.lpParameters = Args.as_ptr();
+    Info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut Info) } == 0 || Info.hProcess.is_null() {
+        return Err(
+            "Windows did not start the administrator installer. Nothing was changed.".into(),
+        );
+    }
+    Ok(ElevatedProcess(Info.hProcess))
 }
 pub fn MigrateLegacy() -> Result<bool, String> {
     let Current = std::env::current_exe().map_err(|E| E.to_string())?;

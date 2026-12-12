@@ -1,6 +1,6 @@
 //! A small native installer/preferences window. It never displays error dialogs.
 use crate::lifecycle::{self, Preferences};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::{
@@ -29,6 +29,7 @@ pub enum Mode {
     Uninstall,
 }
 struct Context {
+    PendingInstall: RefCell<Option<PendingInstall>>,
     InstallScope: Cell<lifecycle::Scope>,
     Mode: Mode,
     Parent: HWND,
@@ -37,6 +38,116 @@ struct Context {
     Installed: Cell<bool>,
     Busy: Cell<bool>,
     Claimed: Arc<AtomicBool>,
+}
+struct PendingInstall {
+    Target: std::path::PathBuf,
+    Process: lifecycle::ElevatedProcess,
+    ResultFile: std::path::PathBuf,
+    Directory: std::path::PathBuf,
+}
+fn IsInstallWorker(Args: &[String]) -> bool {
+    Args.iter().any(|A| A == "--complete-install")
+}
+fn SetupPreferences(Args: &[String]) -> Preferences {
+    Preferences {
+        Background: Args.iter().any(|A| A == "--setup-background=true"),
+        Updates: Args.iter().any(|A| A == "--setup-updates=true"),
+        AutoStart: Args.iter().any(|A| A == "--setup-autostart=true"),
+    }
+}
+fn ReadInstallResult(File: &std::path::Path) -> Result<(), String> {
+    if std::fs::metadata(File).map_err(|_|"The administrator installer closed without reporting a result. Setup is still open; you can try again.")?.len()>16384{return Err("The installer returned an invalid result.".into());}
+    let Value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(File).map_err(|E| E.to_string())?)
+            .map_err(|_| "The installer returned an invalid result.")?;
+    if Value["Installed"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(Value["Error"]
+            .as_str()
+            .unwrap_or("Installation did not complete.")
+            .into())
+    }
+}
+fn VerifyInstalledImage(Target: &std::path::Path) -> Result<(), String> {
+    let Source = std::env::current_exe().map_err(|E| E.to_string())?;
+    let Source =
+        std::fs::read(Source).map_err(|E| format!("Could not read the setup image: {E}"))?;
+    let Installed = std::fs::read(Target)
+        .map_err(|E| format!("The installed application was not found: {E}"))?;
+    if Source != Installed {
+        return Err(
+            "Setup did not find the expected installed application. Please try again.".into(),
+        );
+    }
+    Ok(())
+}
+fn RunInstallWorker(Args: &[String]) -> Result<(), String> {
+    RunInstallWorkerWith(Args, || {
+        if lifecycle::IsAdministrator() {
+            lifecycle::Install(SetupPreferences(Args), lifecycle::Scope::Machine).map(|_| ())
+        } else {
+            Err("Administrator approval was not granted. Installation did not run.".into())
+        }
+    })
+}
+fn RunInstallWorkerWith(
+    Args: &[String],
+    Install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let File = Args
+        .iter()
+        .position(|A| A == "--setup-result")
+        .and_then(|I| Args.get(I + 1))
+        .map(std::path::PathBuf::from)
+        .filter(|P| P.is_absolute() && P.file_name().is_some_and(|N| N == "SetupResult.json"))
+        .ok_or("Missing installer result destination")?;
+    let Result = Install();
+    let Report = match &Result {
+        Ok(()) => serde_json::json!({"Installed":true}),
+        Err(E) => serde_json::json!({"Installed":false,"Error":E}),
+    };
+    lifecycle::AtomicWrite(&File, Report.to_string().as_bytes())?;
+    Result
+}
+unsafe fn InstallFinished(Window: HWND, C: &Context, Result: Result<(), String>) {
+    C.Busy.set(false);
+    EnableWindow(GetDlgItem(Window, ACTION), 1);
+    match Result {
+        Ok(()) => {
+            C.Installed.set(true);
+            for Id in [BACKGROUND, UPDATES, AUTOSTART, ALL_USERS] {
+                EnableWindow(GetDlgItem(Window, Id), 0);
+            }
+            let Scope = C.InstallScope.get();
+            SetWindowTextW(
+                GetDlgItem(Window, STATUS),
+                Wide(&format!(
+                    "Installed in {}. Your choices have been saved.",
+                    lifecycle::InstallDirectoryFor(Scope)
+                        .map(|P| P.display().to_string())
+                        .unwrap_or_default()
+                ))
+                .as_ptr(),
+            );
+            SetWindowTextW(
+                GetDlgItem(Window, ACTION),
+                Wide(
+                    if Scope == lifecycle::Scope::Machine && lifecycle::IsAdministrator() {
+                        "Finish"
+                    } else {
+                        "Open PulseClick"
+                    },
+                )
+                .as_ptr(),
+            );
+            SetWindowTextW(GetDlgItem(Window, CANCEL), Wide("Close").as_ptr());
+        }
+        Err(E) => {
+            lifecycle::Log(&format!("[PulseClick:Setup] {E}"));
+            SetWindowTextW(GetDlgItem(Window, STATUS), Wide(&E).as_ptr());
+        }
+    }
 }
 fn Wide(S: &str) -> Vec<u16> {
     S.encode_utf16().chain(Some(0)).collect()
@@ -129,13 +240,7 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     Mode::Uninstall => "Uninstall PulseClick",
                 };
                 Make("STATIC", Title, 0, 0, 24, 20, 480, 28);
-                let mut P = Preferences::Load();
-                if C.Mode == Mode::Install && std::env::args().any(|A| A == "--complete-install") {
-                    let Args = std::env::args().collect::<Vec<_>>();
-                    P.Background = Args.iter().any(|A| A == "--setup-background=true");
-                    P.Updates = Args.iter().any(|A| A == "--setup-updates=true");
-                    P.AutoStart = Args.iter().any(|A| A == "--setup-autostart=true");
-                }
+                let P = Preferences::Load();
                 if C.Mode != Mode::Uninstall {
                     for (Id, Text, Checked, Y) in [
                         (
@@ -243,9 +348,6 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     );
                     EnableWindow(Update, lifecycle::HasStagedUpdate() as i32);
                 }
-                if C.Mode == Mode::Install && std::env::args().any(|A| A == "--complete-install") {
-                    PostMessageW(Window, WM_COMMAND, ACTION as usize, 0);
-                }
                 Make(
                     "BUTTON",
                     "Cancel",
@@ -289,6 +391,9 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     return 0;
                 }
                 if Id == CANCEL {
+                    if C.Busy.get() {
+                        return 0;
+                    }
                     DestroyWindow(Window);
                     return 0;
                 }
@@ -297,7 +402,9 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                 }
                 EnableWindow(GetDlgItem(Window, ACTION), 0);
                 if C.Installed.get() {
-                    if C.InstallScope.get() == lifecycle::Scope::Machine {
+                    if C.InstallScope.get() == lifecycle::Scope::Machine
+                        && lifecycle::IsAdministrator()
+                    {
                         DestroyWindow(Window);
                         return 0;
                     }
@@ -332,19 +439,57 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                     && Scope == lifecycle::Scope::Machine
                     && !lifecycle::IsAdministrator()
                 {
-                    let Result = (|| {
+                    if SetTimer(Window, 1, 200, None) == 0 {
+                        InstallFinished(
+                            Window,
+                            C,
+                            Err(
+                                "Setup could not start its progress timer. Please try again."
+                                    .into(),
+                            ),
+                        );
+                        return 0;
+                    }
+                    let Result: Result<PendingInstall, String> = (|| {
+                        let Target = lifecycle::InstallDirectoryFor(lifecycle::Scope::Machine)?
+                            .join("PulseClick.exe");
                         let Sid = lifecycle::CurrentUserSid()?;
-                        let Args=format!("--install-all-users --complete-install --setup-background={} --setup-updates={} --setup-autostart={} --setup-data-directory \"{}\" --setup-user-sid {Sid} --setup-user-shortcut \"{}\"",P.Background,P.Updates,P.AutoStart,lifecycle::DataDirectory().display(),lifecycle::UserShortcut()?.display());
-                        lifecycle::Elevate(
+                        let Directory = lifecycle::DataDirectory().join("Setup").join(format!(
+                            "{}-{}",
+                            std::process::id(),
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_err(|E| E.to_string())?
+                                .as_nanos()
+                        ));
+                        std::fs::create_dir_all(&Directory).map_err(|E| E.to_string())?;
+                        let ResultFile = Directory.join("SetupResult.json");
+                        let Args=format!("--install-all-users --complete-install --setup-background={} --setup-updates={} --setup-autostart={} --setup-data-directory \"{}\" --setup-user-sid {Sid} --setup-user-shortcut \"{}\" --setup-result \"{}\"",P.Background,P.Updates,P.AutoStart,lifecycle::DataDirectory().display(),lifecycle::UserShortcut()?.display(),ResultFile.display());
+                        let Process = lifecycle::ElevateTracked(
                             &std::env::current_exe().map_err(|E| E.to_string())?,
                             &Args,
-                        )
+                        )?;
+                        Ok(PendingInstall {
+                            Target,
+                            Process,
+                            ResultFile,
+                            Directory,
+                        })
                     })();
                     match Result {
-                        Ok(()) => {
-                            DestroyWindow(Window);
+                        Ok(Pending) => {
+                            *C.PendingInstall.borrow_mut() = Some(Pending);
+                            for Id in [CANCEL, BACKGROUND, UPDATES, AUTOSTART, ALL_USERS] {
+                                EnableWindow(GetDlgItem(Window, Id), 0);
+                            }
+                            SetWindowTextW(
+                                GetDlgItem(Window, STATUS),
+                                Wide("Installing for all users. This window will show the result.")
+                                    .as_ptr(),
+                            );
                         }
                         Err(E) => {
+                            KillTimer(Window, 1);
                             C.Busy.set(false);
                             EnableWindow(GetDlgItem(Window, ACTION), 1);
                             SetWindowTextW(GetDlgItem(Window, STATUS), Wide(&E).as_ptr());
@@ -364,35 +509,8 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                 match Result {
                     Ok(()) => {
                         if C.Mode == Mode::Install {
-                            for Id in [BACKGROUND, UPDATES, AUTOSTART, ALL_USERS] {
-                                EnableWindow(GetDlgItem(Window, Id), 0);
-                            }
-                            C.Installed.set(true);
-                            SetWindowTextW(
-                                GetDlgItem(Window, STATUS),
-                                Wide(&format!(
-                                    "Installed in {}. {}",
-                                    lifecycle::InstallDirectoryFor(Scope)
-                                        .map(|P| P.display().to_string())
-                                        .unwrap_or_default(),
-                                    if Scope == lifecycle::Scope::Machine {
-                                        "Open PulseClick from the Start menu."
-                                    } else {
-                                        "Your choices have been saved."
-                                    }
-                                ))
-                                .as_ptr(),
-                            );
-                            SetWindowTextW(
-                                GetDlgItem(Window, ACTION),
-                                Wide(if Scope == lifecycle::Scope::Machine {
-                                    "Finish"
-                                } else {
-                                    "Open PulseClick"
-                                })
-                                .as_ptr(),
-                            );
-                            SetWindowTextW(GetDlgItem(Window, CANCEL), Wide("Close").as_ptr());
+                            InstallFinished(Window, C, Ok(()));
+                            return 0;
                         } else {
                             if !C.Parent.is_null() {
                                 PostMessageW(C.Parent, lifecycle::PREFERENCES_CHANGED, 0, 0);
@@ -408,7 +526,37 @@ unsafe fn Dispatch(Window: HWND, Message: u32, W: usize, L: isize) -> isize {
                 0
             }
             WM_CLOSE => {
+                if C.Busy.get() {
+                    return 0;
+                }
                 DestroyWindow(Window);
+                0
+            }
+            WM_TIMER if W == 1 => {
+                let Done = {
+                    let Pending = C.PendingInstall.borrow();
+                    Pending.as_ref().map(|P| P.Process.Finished())
+                };
+                if let Some(Result) = Done {
+                    if !matches!(Result, Ok(false)) {
+                        KillTimer(Window, 1);
+                        let Pending = C.PendingInstall.borrow_mut().take();
+                        if let Some(Pending) = Pending {
+                            let Result = Result
+                                .and_then(|_| ReadInstallResult(&Pending.ResultFile))
+                                .and_then(|_| VerifyInstalledImage(&Pending.Target));
+                            let _ = std::fs::remove_file(&Pending.ResultFile);
+                            let _ = std::fs::remove_dir(&Pending.Directory);
+                            EnableWindow(GetDlgItem(Window, CANCEL), 1);
+                            if Result.is_err() {
+                                for Id in [BACKGROUND, UPDATES, AUTOSTART, ALL_USERS] {
+                                    EnableWindow(GetDlgItem(Window, Id), 1);
+                                }
+                            }
+                            InstallFinished(Window, C, Result);
+                        }
+                    }
+                }
                 0
             }
             WM_DRAWITEM => {
@@ -511,6 +659,7 @@ pub fn OpenWithVisibility(Parent: HWND, Mode: Mode, Visible: bool) -> Result<HWN
         }
         let Claimed = Arc::new(AtomicBool::new(false));
         let Context = Box::new(Context {
+            PendingInstall: RefCell::new(None),
             InstallScope: Cell::new(lifecycle::CurrentScope()),
             Mode,
             Parent,
@@ -582,6 +731,10 @@ pub fn Run(Mode: Mode) -> Result<(), String> {
 }
 pub fn Route() -> Result<bool, String> {
     let Args = std::env::args().collect::<Vec<_>>();
+    if IsInstallWorker(&Args) {
+        RunInstallWorker(&Args)?;
+        return Ok(true);
+    }
     if Args.iter().any(|A| A == "--prepare-machine-maintenance") {
         lifecycle::PrepareMachineMaintenance()?;
         return Ok(true);
@@ -627,6 +780,108 @@ fn IsSetup(Path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod Tests {
     use super::*;
+    #[test]
+    fn WorkerCompletesWithOriginalWindowPresent() {
+        use std::{os::windows::process::CommandExt, path::PathBuf};
+        if let Some(Directory) = std::env::var_os("PULSECLICK_SETUP_WORKER_TEST") {
+            let Directory = PathBuf::from(Directory);
+            let Args = vec![
+                "PulseClickSetup (2).exe".into(),
+                "--complete-install".into(),
+                "--setup-result".into(),
+                Directory
+                    .join("SetupResult.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            assert!(IsInstallWorker(&Args));
+            unsafe {
+                assert!(
+                    !FindWindowW(Wide("PulseClickSetup").as_ptr(), null()).is_null(),
+                    "The original setup window must still exist"
+                );
+            }
+            let Error = std::env::var_os("PULSECLICK_SETUP_WORKER_ERROR").is_some();
+            let Result = RunInstallWorkerWith(&Args, || {
+                if Error {
+                    return Err("Could not copy application: access denied (test).".into());
+                }
+                let Target = Directory.join("qck/PulseClick/PulseClick.exe");
+                std::fs::create_dir_all(Target.parent().unwrap()).map_err(|E| E.to_string())?;
+                std::fs::copy(std::env::current_exe().unwrap(), Target)
+                    .map_err(|E| E.to_string())?;
+                Ok(())
+            });
+            assert_eq!(Result.is_err(), Error);
+            return;
+        }
+        for Error in [false, true] {
+            unsafe {
+                let Directory = std::env::temp_dir().join(format!(
+                    "PulseClick-HandoffTest-{}-{Error}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&Directory).unwrap();
+                let Window = OpenWithVisibility(null_mut(), Mode::Install, false).unwrap();
+                let C = ContextOf(Window).unwrap();
+                C.InstallScope.set(lifecycle::Scope::Machine);
+                C.Busy.set(true);
+                let mut Command = std::process::Command::new(std::env::current_exe().unwrap());
+                Command
+                    .args([
+                        "--exact",
+                        "setup::Tests::WorkerCompletesWithOriginalWindowPresent",
+                        "--test-threads=1",
+                    ])
+                    .env("PULSECLICK_SETUP_WORKER_TEST", &Directory)
+                    .creation_flags(0x08000000)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if Error {
+                    Command.env("PULSECLICK_SETUP_WORKER_ERROR", "1");
+                }
+                let mut Child = Command.spawn().unwrap();
+                let Process = lifecycle::ElevatedProcess::TrackProcess(Child.id()).unwrap();
+                let Target = Directory.join("qck/PulseClick/PulseClick.exe");
+                *C.PendingInstall.borrow_mut() = Some(PendingInstall {
+                    Process,
+                    Target: Target.clone(),
+                    ResultFile: Directory.join("SetupResult.json"),
+                    Directory: Directory.clone(),
+                });
+                assert!(
+                    Child.wait().unwrap().success(),
+                    "The worker test process failed"
+                );
+                Dispatch(Window, WM_TIMER, 1, 0);
+                assert_ne!(IsWindow(Window), 0, "The original setup must stay open");
+                assert!(C.PendingInstall.borrow().is_none());
+                assert!(!C.Busy.get());
+                assert_eq!(C.Installed.get(), !Error);
+                if Error {
+                    let mut Text = [0u16; 512];
+                    let Count = GetWindowTextW(GetDlgItem(Window, STATUS), Text.as_mut_ptr(), 512);
+                    assert!(
+                        String::from_utf16_lossy(&Text[..Count as usize]).contains("access denied")
+                    );
+                } else {
+                    assert!(Target.exists());
+                    std::fs::remove_file(&Target).unwrap();
+                    std::fs::remove_dir(Target.parent().unwrap()).unwrap();
+                    std::fs::remove_dir(Directory.join("qck")).unwrap();
+                    std::fs::remove_dir(&Directory).unwrap();
+                }
+                DestroyWindow(Window);
+            }
+        }
+    }
+    #[test]
+    fn MissingWorkerResultIsAnError() {
+        assert!(
+            ReadInstallResult(&std::env::temp_dir().join("PulseClick-no-worker-result.json"))
+                .is_err()
+        );
+    }
     #[test]
     fn DownloadRenamesStillOpenSetup() {
         for Name in [

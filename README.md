@@ -15,7 +15,7 @@ Choose an installation scope in setup:
 - **Just me:** leave **Install for all users** unchecked. Installs in `%LOCALAPPDATA%\qck\PulseClick` without an administrator prompt.
 - **All users:** check **Install for all users**. Installs in `%ProgramFiles%\qck\PulseClick` with Windows administrator approval and a shared Start menu shortcut.
 
-Setup shows the destination before installing and copies the application there as `PulseClick.exe`. The downloaded setup file is not the installed application. Download names such as `PulseClickSetup (2).exe` still open setup. All-users setup finishes without launching the app as administrator; open PulseClick from the Start menu.
+Setup shows the destination before installing and copies the application there as `PulseClick.exe`. The downloaded setup file is not the installed application. Download names such as `PulseClickSetup (2).exe` still open setup. For an all-users installation, approve Windows administrator access and keep the original setup window open. It waits for the installation result, verifies the installed file, and offers **Open PulseClick** from your normal account. If you manually ran setup as administrator, it offers **Finish** so you can open the app normally from the Start menu. Failures appear in the setup window and lifecycle log.
 
 Startup, tray, update preferences, and profiles belong to your Windows account in either scope. You can change them later using **Settings**. Existing installations in `%LOCALAPPDATA%\Programs\PulseClick` move to the new per-user path when the updated application starts. Profiles stay in their existing data folder.
 
