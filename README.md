@@ -49,11 +49,11 @@ With **Random CPS** enabled, use **Timing pattern** in the Advanced sidebar:
 | Bell-shaped variation | Most intervals stay near the midpoint, with configurable jitter. |
 | Drift and jitter | Separate short-term variation and gradual drift with a timescale in milliseconds. |
 | Motor timing | Adds successive motor-delay differences to drift and jitter. |
-| Personal rhythm | Resamples short sequences of your recorded intervals and hold durations. |
+| Personal rhythm | Resamples recorded click cycles, with an optional target average and adjustable rhythm strength. |
 
-**Timing smoothness** applies only to Correlated variation and accepts 0–95%. Its default is 80%; 0% matches independent randomness. Open **Rhythm settings / Tester** for the other pattern controls, optional session slowdown, and minimum/maximum button hold duration. A hold range of 0–0 ms preserves immediate down/up clicks. Holds are capped at 200 ms and 80% of the current interval so the button releases before the next click. Cancellation interrupts the hold and attempts button release, including if Windows reports an input failure.
+**Timing smoothness** applies only to Correlated variation and accepts 0–95%. Its default is 80%; 0% matches independent randomness. Open **Rhythm settings / Tester** for the other pattern controls, optional session slowdown, and minimum/maximum button hold duration. A hold range of 0–0 ms preserves immediate down/up clicks. Standard and legacy holds are capped at 200 ms and 80% of the incoming interval. Target-scaled Personal rhythm aligns each hold with its following interval, caps it at 200 ms and leaves at least 1 ms released. Cancellation interrupts the hold and attempts button release, including if Windows reports an input failure.
 
-Min/Max remain target bounds after ramp-up. Slowdown reduces speed over the configured duration, subject to those bounds; 0% disables it. Personal rhythm uses recorded timing directly. Choosing **Use personal rhythm** sets the rate bounds from the training run and disables ramp-up. These settings save per profile and stay active when Advanced is hidden. Recorded playback retains its original timing.
+Min/Max remain bounds after ramp-up for the existing patterns. For target-scaled Personal rhythm, they apply only if **Apply main Min/Max limits** is enabled. Slowdown reduces speed over the configured duration; 0% disables it. Choosing **Use personal rhythm** preserves your existing Min/Max and ramp settings. Personal target scaling supports the ramp instead of replacing its timing. These settings save per profile and stay active when Advanced is hidden. Recorded playback retains its original timing.
 
 The pattern option is informed by multilingual tapping research, but it is a synthetic timing model rather than measured human clicking. See [research, sources and configuration variables](docs/TimingResearch.md).
 
@@ -70,9 +70,19 @@ Open **Show advanced > Rhythm settings / Tester**. Opening the tester stops the 
 3. Use **Compare runs** to compare generated personal intervals with the separate validation run.
 4. Select **Use personal rhythm** to apply the recordings, or **Save settings** to keep settings and recordings without changing the selected pattern. **Close** discards this window's changes.
 
+Open **Personal tempo** to enable **Scale rhythm to a target CPS**. Set the target average, such as **20 CPS**, and choose rhythm strength: **100%** preserves relative variation, **0%** gives equal intervals, and intermediate values reduce the spread. Individual gaps can be shorter or longer than the average implies. Narrow instantaneous limits necessarily change that rhythm.
+
+**Include recorded pauses (scaled)** includes gaps of at least 500 ms in the model; when unchecked they are excluded from generation. The original recording is kept. The preview reports complete cycles, excluded pauses, limited intervals, adjusted holds and variation. The threshold is an explicit heuristic, not a fitted measure of human behavior. Main Min/Max inputs disable when the personal model does not use them. See [personal tempo behavior](docs/PersonalTempo.md).
+
+Older format-4 personal profiles initially keep scaling off so playback does not unexpectedly speed up. Enable it deliberately, review the target and pause choice, then select **Use personal rhythm**. Fresh settings default to 20 CPS, 100% strength, pauses excluded and optional Min/Max limits off.
+
+<p align="center">
+  <img src="docs/images/PersonalTempo.png" alt="Personal tempo controls with a 20 CPS target, strength, pauses and optional rate limits; the recording shown is synthetic" width="704">
+</p>
+
 The tester shows measured CPS, interval count, mean interval, coefficient of variation, P50/P95 interval, lag-one correlation, and mean button hold time. It measures Windows message arrival with a monotonic clock, so message delivery and scheduling can affect the results. The initial click establishes the starting timestamp and is not an interval. F12, focus loss, lock, or sleep stops a run.
 
-Only left clicks inside the pad are measured. No cursor positions, keyboard text, or other-application input are recorded by the tester. Saved training and validation runs stay in your local profile. **Clear recordings** removes both draft runs; select **Save settings** to keep that removal. Validation samples are never used to generate clicking. The comparison reports an empirical interval-distribution KS distance, without a significance test or a human-equivalence score. It does not measure game-registered CPS.
+Only left clicks inside the pad are measured. No cursor positions, keyboard text, or other-application input are recorded by the tester. Saved training and validation runs stay in your local profile. **Clear recordings** removes both draft runs; select **Save settings** to keep that removal. Validation samples are never used to generate clicking. The comparison reports an empirical interval-distribution KS distance, without a significance test or a human-equivalence score. With target scaling enabled, the independent validation sequence is normalized to the same mean for a shape comparison. It does not measure game-registered CPS.
 
 CPS counts individual clicks in both click modes. Double-click mode groups consecutive clicks into pairs for the repeat counter. Three double-click cycles produce six clicks. The live CPS display measures emitted input; the application receiving it may register a different rate.
 
@@ -106,6 +116,8 @@ Version 1.7 adds profile format 3 for timing pattern and smoothness. Version 1 a
 
 Version 1.8 saves rhythm settings and both local tester runs in profile format 4. Formats 1–3 remain readable, with a versioned backup before conversion. Older app versions cannot read format 4. Existing profiles keep their timing mode, immediate button release, and no session slowdown.
 
+Version 1.9 saves profile format 5. Formats 1–4 remain readable, and an original format-4 file is backed up as `profiles-v4-backup.txt` before conversion. Older versions cannot read format 5. Training and validation samples remain intact; existing personal profiles keep legacy tempo until target scaling is enabled.
+
 ## Performance
 
 Input monitoring uses asynchronous Windows Raw Input instead of low-level global hooks. Click deadlines wait on a high-resolution timer and cancellation event without polling. Visible progress updates are limited to approximately four per second, and hidden progress does not redraw controls. Follow-cursor clicks do not inject cursor movement.
@@ -125,9 +137,10 @@ Network or installation failures are written to `%LOCALAPPDATA%\PulseClick\lifec
 Requires Windows 10 version 1803 or newer, a Rust MSVC toolchain, and the Windows C++ build tools.
 
 ```powershell
-cargo test --locked -j 1
-cargo build --locked --release -j 1
+python tools/Check.py
 ```
+
+The check script uses Rust 1.98.0 and Python 3. It checks formatting, builds and runs tests on a private desktop, checks Clippy with documented exclusions for existing lint categories, and builds the release with one job. Set `CARGO_TARGET_DIR` to reuse a build cache. Add `--personal-data PATH` only to opt into read-only validation against a local profile file. See [validation notes](docs/TempoValidation.md).
 
 The executable is `target\release\PulseClick.exe`. Running it as `PulseClickSetup.exe`, or with `--install`, opens setup. `--uninstall` opens the uninstaller. `--autostart` launches quietly in the tray.
 

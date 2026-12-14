@@ -1,17 +1,14 @@
 param([switch]$Publish)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
-$Cargo = (Get-Command cargo -ErrorAction Stop).Source
-& $Cargo fmt -- --check
-if ($LASTEXITCODE -ne 0) { throw 'Formatting checks failed.' }
-& $Cargo test --locked -j 1
-if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
-& $Cargo build --locked --release -j 1
-if ($LASTEXITCODE -ne 0) { throw 'The release build failed.' }
+& python tools/Check.py
+if ($LASTEXITCODE -ne 0) { throw 'Build or isolated checks failed.' }
+$Target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $PWD 'target' }
+$Image = Join-Path $Target 'release/PulseClick.exe'
 $Version = ((Get-Content Cargo.toml | Select-String '^version = "([^"]+)"').Matches.Groups[1].Value)
 New-Item -ItemType Directory -Path artifacts -Force | Out-Null
-Copy-Item -LiteralPath 'target\release\PulseClick.exe' -Destination 'artifacts\PulseClick.exe' -Force
-Copy-Item -LiteralPath 'target\release\PulseClick.exe' -Destination 'artifacts\PulseClickSetup.exe' -Force
+Copy-Item -LiteralPath $Image -Destination 'artifacts\PulseClick.exe' -Force
+Copy-Item -LiteralPath $Image -Destination 'artifacts\PulseClickSetup.exe' -Force
 Copy-Item -LiteralPath 'README.md','PERFORMANCE.md','RELEASE_NOTES.md' -Destination 'artifacts' -Force
 Copy-Item -LiteralPath 'docs' -Destination 'artifacts' -Recurse -Force
 Compress-Archive -LiteralPath 'artifacts\PulseClick.exe','artifacts\README.md','artifacts\PERFORMANCE.md','artifacts\RELEASE_NOTES.md','artifacts\docs' -DestinationPath 'artifacts\PulseClick-Windows-x64.zip' -Force

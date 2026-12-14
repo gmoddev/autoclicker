@@ -1,5 +1,7 @@
 # Click timing research and implementation
 
+For current target-scaled Personal mode, see [Personal tempo](PersonalTempo.md). The version-1.8 raw-sampling behavior below remains available for existing profiles with target scaling disabled.
+
 Research date: December 12, 2026.
 
 The supplied illustration distinguishes fixed spacing, independent random spacing, and human clicking. It is illustrative, not a measurement of PulseClick, a person, or a game. Published finger-tapping research supports studying the sequence of intervals, including changes over time, rather than judging a pattern from a few marks.

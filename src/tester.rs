@@ -13,6 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Graphics::Gdi::*,
+    UI::Controls::BST_CHECKED,
     UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, ReleaseCapture, SetCapture},
 };
 use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
@@ -32,6 +33,19 @@ pub fn Stop() {
 pub fn Take() -> Option<(Options, bool)> {
     RESULT.lock().ok()?.take()
 }
+pub unsafe fn DialogMessage(Message: &mut crate::native::MSG) -> bool {
+    if !IsOpen() || !(WM_KEYFIRST..=WM_KEYLAST).contains(&Message.Message) {
+        return false;
+    }
+    let Root = GetAncestor(Message.Window as _, GA_ROOT);
+    let mut Name = [0u16; 32];
+    let Count = GetClassNameW(Root, Name.as_mut_ptr(), Name.len() as i32).max(0) as usize;
+    let Class = Wide("PulseClickTester");
+    if Name[..Count] != Class[..Class.len() - 1] {
+        return false;
+    }
+    IsDialogMessageW(Root, Message as *mut crate::native::MSG as *mut MSG) != 0
+}
 struct State {
     Parent: isize,
     Options: Options,
@@ -40,6 +54,9 @@ struct State {
     Last: Option<Instant>,
     Samples: Vec<Sample>,
     Validation: bool,
+    PersonalPane: bool,
+    PreviewDirty: bool,
+    Limits: (f64, f64),
     Font: isize,
     Brush: windows_sys::Win32::Graphics::Gdi::HBRUSH,
 }
@@ -71,6 +88,7 @@ unsafe fn Finish(W: windows_sys::Win32::Foundation::HWND, S: &mut State) {
     S.Started = None;
     S.Down = None;
     S.Last = None;
+    S.PreviewDirty = true;
     if !S.Samples.is_empty() {
         if S.Validation {
             S.Options.Validation = S.Samples.clone();
@@ -91,6 +109,65 @@ unsafe fn Finish(W: windows_sys::Win32::Foundation::HWND, S: &mut State) {
             rhythm::Summary(&S.Samples)
         ),
     );
+}
+unsafe fn ReadOptions(
+    W: windows_sys::Win32::Foundation::HWND,
+    S: &State,
+) -> Result<Options, String> {
+    let Read = |Id| -> Result<f64, String> {
+        let mut T = [0u16; 128];
+        let N = GetWindowTextW(GetDlgItem(W, Id), T.as_mut_ptr(), 128);
+        String::from_utf16_lossy(&T[..N.max(0) as usize])
+            .trim()
+            .parse()
+            .map_err(|_| "Enter valid numbers for rhythm settings.".into())
+    };
+    let mut O = S.Options.clone();
+    O.JitterPercent = Read(20)?;
+    O.DriftPercent = Read(21)?;
+    O.DriftTimescaleMs = Read(22)?;
+    O.MotorVariationMs = Read(23)?;
+    O.HoldMinMs = Read(24)?;
+    O.HoldMaxMs = Read(25)?;
+    O.SlowdownPercent = Read(26)?;
+    O.SlowdownSeconds = Read(27)?;
+    O.PersonalScale = SendMessageW(GetDlgItem(W, 30), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    O.PersonalTargetCps = Read(31)?;
+    O.PersonalStrength = Read(32)?;
+    O.PersonalIncludePauses =
+        SendMessageW(GetDlgItem(W, 33), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    O.PersonalBounds = SendMessageW(GetDlgItem(W, 34), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    O.Validate()?;
+    Ok(O)
+}
+unsafe fn Pane(W: windows_sys::Win32::Foundation::HWND, S: &mut State, Personal: bool) {
+    S.PersonalPane = Personal;
+    for Id in (20..28).chain(120..128) {
+        ShowWindow(
+            GetDlgItem(W, Id),
+            if Personal { SW_HIDE } else { SW_SHOWNA },
+        );
+    }
+    for Id in (30..36).chain([131, 132]) {
+        ShowWindow(
+            GetDlgItem(W, Id),
+            if Personal { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
+    S.PreviewDirty = true;
+    InvalidateRect(W, std::ptr::null(), 1);
+}
+unsafe fn Preview(W: windows_sys::Win32::Foundation::HWND, S: &mut State) {
+    let On = SendMessageW(GetDlgItem(W, 30), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    for Id in [31, 32, 33, 34] {
+        EnableWindow(GetDlgItem(W, Id), On as i32);
+    }
+    let Message = match ReadOptions(W, S) {
+        Ok(O) => crate::personal::Preview(&O, S.Limits.0, S.Limits.1),
+        Err(E) => E,
+    };
+    Text(W, 35, &Message);
+    S.PreviewDirty = false;
 }
 unsafe extern "system" fn Proc(
     W: windows_sys::Win32::Foundation::HWND,
@@ -125,8 +202,9 @@ unsafe extern "system" fn Proc(
     let S = &mut *Borrow;
     match M {
         WM_CREATE => {
+            let Font = S.Font;
             let Make = |Class: &str, T: &str, Id: i32, X, Y, Width, Height, Style| {
-                let Style = if Class == "BUTTON" {
+                let Style = if Class == "BUTTON" && Style & 15 != BS_AUTOCHECKBOX as u32 {
                     (Style & !15) | BS_OWNERDRAW as u32
                 } else {
                     Style
@@ -135,7 +213,14 @@ unsafe extern "system" fn Proc(
                     0,
                     Wide(Class).as_ptr(),
                     Wide(T).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | Style,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | Style
+                        | if matches!(Class, "BUTTON" | "EDIT") {
+                            WS_TABSTOP
+                        } else {
+                            0
+                        },
                     X,
                     Y,
                     Width,
@@ -145,7 +230,12 @@ unsafe extern "system" fn Proc(
                     GetModuleHandleW(std::ptr::null()),
                     std::ptr::null(),
                 );
-                SendMessageW(H, WM_SETFONT, S.Font as usize, 1);
+                SendMessageW(H, WM_SETFONT, Font as usize, 1);
+                crate::native::SetWindowTheme(
+                    H as _,
+                    Wide("DarkMode_Explorer").as_ptr(),
+                    std::ptr::null(),
+                );
                 H
             };
             Make(
@@ -238,8 +328,8 @@ unsafe extern "system" fn Proc(
             .enumerate()
             {
                 let X = 18 + (I % 2) as i32 * 340;
-                let Y = 430 + (I / 2) as i32 * 55;
-                Make("STATIC", Label, 0, X, Y, 310, 22, 0);
+                let Y = 466 + (I / 2) as i32 * 46;
+                Make("STATIC", Label, 120 + I as i32, X, Y, 310, 22, 0);
                 Make(
                     "EDIT",
                     &Values[I].to_string(),
@@ -251,6 +341,111 @@ unsafe extern "system" fn Proc(
                     WS_BORDER | ES_AUTOHSCROLL as u32,
                 );
             }
+            Make(
+                "BUTTON",
+                "Pattern settings",
+                9,
+                18,
+                427,
+                200,
+                32,
+                BS_PUSHBUTTON as u32,
+            );
+            Make(
+                "BUTTON",
+                "Personal tempo",
+                10,
+                230,
+                427,
+                200,
+                32,
+                BS_PUSHBUTTON as u32,
+            );
+            Make(
+                "BUTTON",
+                "Scale rhythm to a target CPS",
+                30,
+                18,
+                470,
+                650,
+                28,
+                BS_AUTOCHECKBOX as u32,
+            );
+            Make(
+                "STATIC",
+                "Target average CPS (0.01-1000)",
+                131,
+                18,
+                508,
+                310,
+                22,
+                0,
+            );
+            Make(
+                "EDIT",
+                &S.Options.PersonalTargetCps.to_string(),
+                31,
+                18,
+                532,
+                300,
+                28,
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+            );
+            Make(
+                "STATIC",
+                "Rhythm strength % (0-100)",
+                132,
+                358,
+                508,
+                310,
+                22,
+                0,
+            );
+            Make(
+                "EDIT",
+                &S.Options.PersonalStrength.to_string(),
+                32,
+                358,
+                532,
+                300,
+                28,
+                WS_BORDER | ES_AUTOHSCROLL as u32,
+            );
+            Make(
+                "BUTTON",
+                "Include recorded pauses (scaled)",
+                33,
+                18,
+                570,
+                330,
+                28,
+                BS_AUTOCHECKBOX as u32,
+            );
+            Make(
+                "BUTTON",
+                "Apply main Min/Max limits",
+                34,
+                358,
+                570,
+                310,
+                28,
+                BS_AUTOCHECKBOX as u32,
+            );
+            Make("STATIC", "", 35, 18, 608, 660, 45, 0);
+            for (Id, On) in [
+                (30, S.Options.PersonalScale),
+                (33, S.Options.PersonalIncludePauses),
+                (34, S.Options.PersonalBounds),
+            ] {
+                SendMessageW(
+                    GetDlgItem(W, Id),
+                    BM_SETCHECK,
+                    if On { BST_CHECKED as usize } else { 0 },
+                    0,
+                );
+            }
+            let Personal = !S.Options.Training.is_empty();
+            Pane(W, S, Personal);
             Make(
                 "BUTTON",
                 "Save settings",
@@ -281,7 +476,13 @@ unsafe extern "system" fn Proc(
                 32,
                 BS_PUSHBUTTON as u32,
             );
-            Text(W,90,&format!("Training: {} intervals. Validation: {} intervals.\r\nStart a run to measure clicking. Slowdown 0% disables session slowdown.",S.Options.Training.len(),S.Options.Validation.len()));
+            let Pauses = S
+                .Options
+                .Training
+                .iter()
+                .filter(|P| P.IntervalMs >= crate::personal::PauseMs)
+                .count();
+            Text(W,90,&format!("Training: {} intervals. Validation: {} intervals.\r\n{} training pauses >=500 ms. Review Personal tempo before applying.",S.Options.Training.len(),S.Options.Validation.len(),Pauses));
             Make(
                 "BUTTON",
                 "Clear recordings",
@@ -342,7 +543,15 @@ unsafe extern "system" fn Proc(
             0
         }
         WM_COMMAND => {
+            if A >> 16 == EN_CHANGE as usize && matches!(A & 65535, 20..=27 | 31 | 32) {
+                S.PreviewDirty = true;
+                return 0;
+            }
             match A & 65535 {
+                9 | 10 => Pane(W, S, A & 65535 == 10),
+                30 | 33 | 34 => {
+                    S.PreviewDirty = true;
+                }
                 1 | 2 => {
                     STOP.store(false, Ordering::Release);
                     Finish(W, S);
@@ -360,7 +569,11 @@ unsafe extern "system" fn Proc(
                 3 => Finish(W, S),
                 7 => {
                     Finish(W, S);
-                    Text(W, 90, &rhythm::Comparison(&S.Options));
+                    let Message = match ReadOptions(W, S) {
+                        Ok(O) => rhythm::ComparisonWithLimits(&O, S.Limits.0, S.Limits.1),
+                        Err(E) => E,
+                    };
+                    Text(W, 90, &Message);
                 }
                 8 => {
                     Finish(W, S);
@@ -378,26 +591,20 @@ unsafe extern "system" fn Proc(
                 }
                 4 | 5 => {
                     Finish(W, S);
-                    let Read = |Id| -> Result<f64, String> {
-                        let mut T = [0u16; 128];
-                        let N = GetWindowTextW(GetDlgItem(W, Id), T.as_mut_ptr(), 128);
-                        String::from_utf16_lossy(&T[..N.max(0) as usize])
-                            .parse()
-                            .map_err(|_| "Enter valid numbers for rhythm settings.".into())
-                    };
                     let R = (|| -> Result<Options, String> {
-                        let mut O = S.Options.clone();
-                        O.JitterPercent = Read(20)?;
-                        O.DriftPercent = Read(21)?;
-                        O.DriftTimescaleMs = Read(22)?;
-                        O.MotorVariationMs = Read(23)?;
-                        O.HoldMinMs = Read(24)?;
-                        O.HoldMaxMs = Read(25)?;
-                        O.SlowdownPercent = Read(26)?;
-                        O.SlowdownSeconds = Read(27)?;
-                        O.Validate()?;
+                        let O = ReadOptions(W, S)?;
                         if A & 65535 == 5 && (O.Training.len() < 20 || O.Validation.len() < 20) {
                             return Err("Record separate training and validation runs of at least 20 intervals each.".into());
+                        }
+                        if O.PersonalScale && O.Training.len() >= 20 {
+                            let P = crate::Profile {
+                                Random: true,
+                                Rhythm: O.clone(),
+                                MinCps: S.Limits.0,
+                                MaxCps: S.Limits.1,
+                                ..crate::Profile::default()
+                            };
+                            crate::personal::Model::New(&P)?;
                         }
                         Ok(O)
                     })();
@@ -416,6 +623,9 @@ unsafe extern "system" fn Proc(
             0
         }
         WM_TIMER => {
+            if S.PersonalPane && S.PreviewDirty && S.Started.is_none() {
+                Preview(W, S);
+            }
             if S.Started.is_some() {
                 if STOP.swap(false, Ordering::AcqRel)
                     || crate::safety::Blocked()
@@ -448,6 +658,25 @@ unsafe extern "system" fn Proc(
             SetBkColor(A as _, crate::appearance::BACKGROUND);
             S.Brush as isize
         }
+        WM_NOTIFY => {
+            let Header = &*(B as *const crate::native::NMHDR);
+            if Header.Code == (-12i32) as u32 {
+                let Draw = &*(B as *const crate::native::NMCUSTOMDRAW);
+                if Draw.Stage == 1 && matches!(GetDlgCtrlID(Header.Window as _), 30 | 33 | 34) {
+                    crate::appearance::DrawButton(
+                        Header.Window,
+                        Draw.Dc,
+                        Draw.Rect,
+                        Draw.State,
+                        S.Font,
+                        true,
+                    );
+                    return 4;
+                }
+            }
+            drop(Borrow);
+            DefWindowProcW(W, M, A, B)
+        }
         WM_DRAWITEM => {
             let Item = &*(B as *const crate::native::DRAWITEMSTRUCT);
             if Item.Id == 91 {
@@ -461,7 +690,11 @@ unsafe extern "system" fn Proc(
                 Item.Window,
                 Item.Dc,
                 Item.Rect,
-                Item.State,
+                if (Item.Id == 9 && !S.PersonalPane) || (Item.Id == 10 && S.PersonalPane) {
+                    Item.State | 1
+                } else {
+                    Item.State
+                },
                 S.Font,
                 false,
             );
@@ -484,16 +717,23 @@ unsafe extern "system" fn Proc(
             crate::NotifyInput();
             0
         }
-        _ => DefWindowProcW(W, M, A, B),
+        _ => {
+            // Default printing/painting synchronously reenters color and owner-draw
+            // handlers. Release the controller before allowing that native work.
+            drop(Borrow);
+            DefWindowProcW(W, M, A, B)
+        }
     }
 }
-pub fn Open(Parent: isize, Options: Options) -> Result<(), String> {
-    OpenWithVisibility(Parent, Options, true).map(|_| ())
+pub fn Open(Parent: isize, Options: Options, Min: f64, Max: f64) -> Result<(), String> {
+    OpenWithVisibility(Parent, Options, true, Min, Max).map(|_| ())
 }
 pub fn OpenWithVisibility(
     Parent: isize,
     Options: Options,
     Visible: bool,
+    Min: f64,
+    Max: f64,
 ) -> Result<windows_sys::Win32::Foundation::HWND, String> {
     unsafe {
         if OPEN.swap(true, Ordering::AcqRel) {
@@ -535,6 +775,9 @@ pub fn OpenWithVisibility(
             Last: None,
             Samples: vec![],
             Validation: false,
+            PersonalPane: false,
+            PreviewDirty: true,
+            Limits: (Min, Max),
             Font,
             Brush: CreateSolidBrush(crate::appearance::BACKGROUND),
         };
@@ -597,7 +840,7 @@ mod Tests {
             .lock()
             .unwrap_or_else(|P| P.into_inner());
         unsafe {
-            let W = OpenWithVisibility(0, Options::default(), false).unwrap();
+            let W = OpenWithVisibility(0, Options::default(), false, 8.0, 12.0).unwrap();
             assert_eq!(
                 SendMessageW(GetDlgItem(W, 91), WM_NCHITTEST, 0, 0),
                 HTTRANSPARENT as isize
@@ -635,6 +878,55 @@ mod Tests {
             assert!(Take().is_none());
             assert!(rhythm::Comparison(&S.Options).contains("KS distance"));
             drop(Draft);
+            SendMessageW(W, WM_COMMAND, 10, 0);
+            SendMessageW(W, WM_TIMER, 1, 0);
+            assert_ne!(
+                GetWindowLongPtrW(GetDlgItem(W, 31), GWL_STYLE) & WS_VISIBLE as isize,
+                0
+            );
+            assert_eq!(
+                GetWindowLongPtrW(GetDlgItem(W, 20), GWL_STYLE) & WS_VISIBLE as isize,
+                0
+            );
+            let ReadText = |Id| {
+                let mut B = [0u16; 1024];
+                let N = GetWindowTextW(GetDlgItem(W, Id), B.as_mut_ptr(), 1024);
+                String::from_utf16_lossy(&B[..N as usize])
+            };
+            assert!(ReadText(35).contains("20.00 CPS"));
+            crate::preview::Render(W as _, "TestResults/PersonalTempo.bmp");
+            let Image = std::fs::read("TestResults/PersonalTempo.bmp").unwrap();
+            let Width = i32::from_le_bytes(Image[18..22].try_into().unwrap()) as usize;
+            let Pixel = |X, Y| {
+                let At = 54 + (Y * Width + X) * 4;
+                [Image[At + 2], Image[At + 1], Image[At]]
+            };
+            assert_eq!(Pixel(9, 400), [0x10, 0x13, 0x18]);
+            assert_eq!(Pixel(25, 102), [0x19, 0x1e, 0x26]);
+            Text(W, 31, "0");
+            SendMessageW(W, WM_COMMAND, 5, 0);
+            assert!(Take().is_none());
+            assert!(!ReadText(90).is_empty());
+            Text(W, 31, "20");
+            SendMessageW(GetDlgItem(W, 34), BM_SETCHECK, BST_CHECKED as usize, 0);
+            SendMessageW(W, WM_COMMAND, 34, 0);
+            SendMessageW(W, WM_TIMER, 1, 0);
+            assert!(ReadText(35).contains("Min/Max"));
+            SendMessageW(GetDlgItem(W, 34), BM_SETCHECK, 0, 0);
+            SendMessageW(W, WM_COMMAND, 34, 0);
+            SendMessageW(W, WM_TIMER, 1, 0);
+            Text(
+                W,
+                90,
+                "Training and validation saved in this draft. Raw recordings are kept.",
+            );
+            crate::preview::Render(W as _, "TestResults/PersonalTempo.bmp");
+            SendMessageW(W, WM_COMMAND, 9, 0);
+            assert_eq!(ReadText(31), "20");
+            assert_ne!(
+                GetWindowLongPtrW(GetDlgItem(W, 20), GWL_STYLE) & WS_VISIBLE as isize,
+                0
+            );
             SendMessageW(W, WM_COMMAND, 5, 0);
             let mut Message = std::mem::zeroed();
             assert_ne!(
@@ -645,9 +937,11 @@ mod Tests {
             let (Saved, Personal) = Take().unwrap();
             assert!(Personal);
             assert_eq!(Saved.Training.len(), 25);
+            assert!(Saved.PersonalScale && !Saved.PersonalIncludePauses && !Saved.PersonalBounds);
+            assert_eq!(Saved.PersonalTargetCps, 20.0);
             assert!(!IsOpen());
             JustClosed();
-            let DraftWindow = OpenWithVisibility(0, Saved.clone(), false).unwrap();
+            let DraftWindow = OpenWithVisibility(0, Saved.clone(), false, 8.0, 12.0).unwrap();
             SendMessageW(DraftWindow, WM_COMMAND, 8, 0);
             SendMessageW(DraftWindow, WM_COMMAND, 6, 0);
             assert_ne!(

@@ -1,15 +1,15 @@
-PulseClick 1.8 adds timing models and a local clicking tester.
+PulseClick 1.9 adds target-scaled personal rhythm.
 
-- Choose Bell-shaped variation, Drift and jitter, Motor timing, or Personal rhythm alongside the existing Independent and Correlated modes.
-- Open Show advanced > Rhythm settings / Tester to configure jitter, drift, its timescale, motor variation, hold durations and optional session slowdown.
-- Measure your clicking in a dedicated pad. The tester reports CPS, interval count, mean interval, variation, P50/P95, lag-one correlation and mean hold time.
-- Record separate training and validation runs, compare their interval distributions, and apply Personal rhythm. Generation uses short sequences from training only. Recordings stay local and save only when requested.
-- Opening the tester stops clicking and suspends activation hotkeys. F12, focus loss, lock and sleep finish a recording run. Closing the tester discards its draft changes.
-- Nonzero button holds release on cancellation and attempt release after input delivery errors. Holds are capped below the click interval. Existing profiles retain immediate down/up clicks and no session slowdown.
-- Profile format 4 retains older settings and creates a versioned backup before migration. New settings remain active when Advanced is hidden. Recording playback keeps its original timing.
+- Set a personal average CPS independently from instantaneous Min/Max limits. Fresh settings default to 20 CPS.
+- Adjust strength from 0% for equal intervals to 100% for full recorded relative variation.
+- Review recorded pauses separately. Excluding them changes the model while keeping both raw recordings intact.
+- Preview complete cycles, excluded pauses, limited intervals, adjusted holds and variation.
+- Scale press durations with their correctly aligned following intervals. Holds remain cancellable, capped at 200 ms and budgeted to leave released time.
+- Personal target scaling now supports ramp-up. Applying it preserves bounds and ramp settings instead of deriving a very low minimum from one long gap.
+- Main Min/Max inputs disable when the personal model does not use them. Effective-rate text shows the target, including double-click pair rates.
+- Compact Pattern settings and Personal tempo panes keep the tester at its existing size. A reentrant paint fix keeps controls themed during native printing and redraw. Keyboard navigation routes through the tester.
+- Profile format 5 reads formats 1-4 and backs up a format-4 file before conversion. Existing personal profiles keep their tempo until target scaling is explicitly enabled.
 
-Validated with 60 offline tests covering pattern bounds, serial dependence, held-out data separation, slowdown, measurement calculations, hold release and cancellation, profile migration, native controls, installer behavior and update verification. No in-game or human-equivalence validation was performed. The tester's comparison checks interval distributions, not anti-cheat effectiveness or a claim that generated input is human.
+Validated with model, mock-engine and native-control tests plus a local recording simulation. No real mouse input, in-game validation or human-equivalence validation was performed.
 
-Read the [research and configuration notes](https://github.com/gmoddev/autoclicker/blob/main/docs/TimingResearch.md).
-
-Download **PulseClickSetup.exe** to install or update, or use the portable ZIP. Close older copies before installing. Startup never starts clicking automatically.
+Open Show advanced > Rhythm settings / Tester > Personal tempo, enable Scale rhythm to a target CPS, review the target and pause settings, then select Use personal rhythm.

@@ -15,6 +15,11 @@ pub struct Options {
     pub HoldMaxMs: f64,
     pub SlowdownPercent: f64,
     pub SlowdownSeconds: f64,
+    pub PersonalScale: bool,
+    pub PersonalTargetCps: f64,
+    pub PersonalStrength: f64,
+    pub PersonalIncludePauses: bool,
+    pub PersonalBounds: bool,
     pub Training: Vec<Sample>,
     pub Validation: Vec<Sample>,
 }
@@ -29,6 +34,11 @@ impl Default for Options {
             HoldMaxMs: 0.0,
             SlowdownPercent: 0.0,
             SlowdownSeconds: 120.0,
+            PersonalScale: true,
+            PersonalTargetCps: 20.0,
+            PersonalStrength: 100.0,
+            PersonalIncludePauses: false,
+            PersonalBounds: false,
             Training: vec![],
             Validation: vec![],
         }
@@ -36,6 +46,13 @@ impl Default for Options {
 }
 impl Options {
     pub fn Validate(&self) -> Result<(), String> {
+        if !self.PersonalTargetCps.is_finite() || !(0.01..=1000.0).contains(&self.PersonalTargetCps)
+        {
+            return Err("Personal target CPS must be between 0.01 and 1000.".into());
+        }
+        if !self.PersonalStrength.is_finite() || !(0.0..=100.0).contains(&self.PersonalStrength) {
+            return Err("Personal rhythm strength must be between 0 and 100 percent.".into());
+        }
         for (Value, Min, Max) in [
             (self.JitterPercent, 0.0, 50.0),
             (self.DriftPercent, 0.0, 50.0),
@@ -45,6 +62,8 @@ impl Options {
             (self.HoldMaxMs, 0.0, 200.0),
             (self.SlowdownPercent, 0.0, 80.0),
             (self.SlowdownSeconds, 1.0, 86400.0),
+            (self.PersonalTargetCps, 0.01, 1000.0),
+            (self.PersonalStrength, 0.0, 100.0),
         ] {
             if !Value.is_finite() || Value < Min || Value > Max {
                 return Err("A rhythm setting is outside its allowed range.".into());
@@ -70,17 +89,51 @@ impl Options {
         Ok(())
     }
     pub fn Encode(&self) -> String {
-        serde_json::json!({"JitterPercent":self.JitterPercent,"DriftPercent":self.DriftPercent,"DriftTimescaleMs":self.DriftTimescaleMs,"MotorVariationMs":self.MotorVariationMs,"HoldMinMs":self.HoldMinMs,"HoldMaxMs":self.HoldMaxMs,"SlowdownPercent":self.SlowdownPercent,"SlowdownSeconds":self.SlowdownSeconds,"Training":self.Training.iter().map(|S|[S.IntervalMs,S.HoldMs]).collect::<Vec<_>>(),"Validation":self.Validation.iter().map(|S|[S.IntervalMs,S.HoldMs]).collect::<Vec<_>>()}).to_string()
+        serde_json::json!({"JitterPercent":self.JitterPercent,"DriftPercent":self.DriftPercent,"DriftTimescaleMs":self.DriftTimescaleMs,"MotorVariationMs":self.MotorVariationMs,"HoldMinMs":self.HoldMinMs,"HoldMaxMs":self.HoldMaxMs,"SlowdownPercent":self.SlowdownPercent,"SlowdownSeconds":self.SlowdownSeconds,"PersonalScale":self.PersonalScale,"PersonalTargetCps":self.PersonalTargetCps,"PersonalStrength":self.PersonalStrength,"PersonalIncludePauses":self.PersonalIncludePauses,"PersonalBounds":self.PersonalBounds,"Training":self.Training.iter().map(|S|[S.IntervalMs,S.HoldMs]).collect::<Vec<_>>(),"Validation":self.Validation.iter().map(|S|[S.IntervalMs,S.HoldMs]).collect::<Vec<_>>()}).to_string()
     }
     pub fn Decode(Text: &str) -> Result<Self, String> {
+        Self::DecodeVersion(Text, false)
+    }
+    pub fn DecodeVersion(Text: &str, Current: bool) -> Result<Self, String> {
         if Text.len() > 1000000 {
             return Err("Personal profile is too large.".into());
         }
         let V: serde_json::Value =
             serde_json::from_str(Text).map_err(|_| "Invalid rhythm settings")?;
+        if Current
+            && [
+                "PersonalScale",
+                "PersonalTargetCps",
+                "PersonalStrength",
+                "PersonalIncludePauses",
+                "PersonalBounds",
+            ]
+            .iter()
+            .any(|K| V.get(K).is_none())
+        {
+            return Err(
+                "The personal tempo settings are incomplete. The original profile was kept.".into(),
+            );
+        }
         let N = |K: &str| {
             V[K].as_f64()
                 .ok_or_else(|| format!("Missing rhythm setting {K}"))
+        };
+        let Flag = |K: &str, Default| -> Result<bool, String> {
+            match V.get(K) {
+                None => Ok(Default),
+                Some(V) => V
+                    .as_bool()
+                    .ok_or_else(|| format!("Invalid rhythm setting {K}")),
+            }
+        };
+        let Optional = |K: &str, Default| -> Result<f64, String> {
+            match V.get(K) {
+                None => Ok(Default),
+                Some(V) => V
+                    .as_f64()
+                    .ok_or_else(|| format!("Invalid rhythm setting {K}")),
+            }
         };
         let Read = |K: &str| -> Result<Vec<Sample>, String> {
             V[K].as_array()
@@ -103,6 +156,11 @@ impl Options {
             HoldMaxMs: N("HoldMaxMs")?,
             SlowdownPercent: N("SlowdownPercent")?,
             SlowdownSeconds: N("SlowdownSeconds")?,
+            PersonalScale: Flag("PersonalScale", false)?,
+            PersonalTargetCps: Optional("PersonalTargetCps", 20.0)?,
+            PersonalStrength: Optional("PersonalStrength", 100.0)?,
+            PersonalIncludePauses: Flag("PersonalIncludePauses", false)?,
+            PersonalBounds: Flag("PersonalBounds", false)?,
             Training: Read("Training")?,
             Validation: Read("Validation")?,
         };
@@ -136,6 +194,9 @@ pub fn Normal(Seed: &mut u64) -> f64 {
     (0..12).map(|_| RandomUnit(Seed)).sum::<f64>() - 6.0
 }
 pub fn Comparison(O: &Options) -> String {
+    ComparisonWithLimits(O, 0.01, 1000.0)
+}
+pub fn ComparisonWithLimits(O: &Options, Min: f64, Max: f64) -> String {
     if O.Training.len() < 20 || O.Validation.len() < 20 {
         return "Record at least 20 intervals in each separate run before comparing.".into();
     }
@@ -144,12 +205,37 @@ pub fn Comparison(O: &Options) -> String {
     let P = Profile {
         Random: true,
         TimingPattern: TimingPattern::Personal,
-        MinCps: 0.01,
-        MaxCps: 1000.0,
+        MinCps: Min,
+        MaxCps: Max,
         Rhythm: O.clone(),
         ..Profile::default()
     };
-    let mut State = State::default();
+    let mut State = match State::New(&P) {
+        Ok(S) => S,
+        Err(E) => return E,
+    };
+    let mut Observed = if O.PersonalScale {
+        if let Err(E) = crate::personal::Model::New(&P) {
+            return E;
+        }
+        let mut Validation = P.clone();
+        Validation.Rhythm.Training = O.Validation.clone();
+        Validation.Rhythm.PersonalStrength = 100.0;
+        Validation.Rhythm.PersonalBounds = false;
+        let M = match crate::personal::Model::New(&Validation) {
+            Ok(M) => M,
+            Err(E) => return E,
+        };
+        M.Cycles
+            .iter()
+            .map(|C| C.Ratio * M.MeanMs)
+            .collect::<Vec<_>>()
+    } else {
+        O.Validation
+            .iter()
+            .map(|S| S.IntervalMs)
+            .collect::<Vec<_>>()
+    };
     let mut Seed = 73;
     let mut Generated = (0..1000)
         .map(|_| {
@@ -166,11 +252,6 @@ pub fn Comparison(O: &Options) -> String {
         })
         .collect::<Vec<_>>();
     Generated.sort_by(f64::total_cmp);
-    let mut Observed = O
-        .Validation
-        .iter()
-        .map(|S| S.IntervalMs)
-        .collect::<Vec<_>>();
     Observed.sort_by(f64::total_cmp);
     let mut Ks = 0.0f64;
     for X in Generated.iter().chain(Observed.iter()) {
@@ -178,10 +259,11 @@ pub fn Comparison(O: &Options) -> String {
         let B = Observed.partition_point(|Y| Y <= X) as f64 / Observed.len() as f64;
         Ks = Ks.max((A - B).abs());
     }
-    format!("Held-out comparison: training {:.2} CPS; validation {:.2} CPS\r\nGenerated vs validation interval KS distance {:.3} (smaller is closer).\r\nDistribution check only; this does not establish human equivalence.",1000.0/MeanTrain,1000.0/MeanValid,Ks)
+    format!("Recorded: training {:.2} CPS; validation {:.2} CPS\r\n{} interval KS distance {:.3} (smaller is closer).\r\nDistribution check only; this does not establish human equivalence.",1000.0/MeanTrain,1000.0/MeanValid,if O.PersonalScale { "Tempo-normalized" } else { "Generated vs validation" },Ks)
 }
 #[derive(Default)]
 pub struct State {
+    Prepared: Option<crate::personal::Sampler>,
     LastElapsed: Option<f64>,
     Drift: f64,
     Motor: f64,
@@ -189,6 +271,18 @@ pub struct State {
     BlockLeft: usize,
 }
 impl State {
+    pub fn New(P: &Profile) -> Result<Self, String> {
+        let Prepared =
+            if P.Random && P.TimingPattern == TimingPattern::Personal && P.Rhythm.PersonalScale {
+                Some(crate::personal::Sampler::New(P)?)
+            } else {
+                None
+            };
+        Ok(Self {
+            Prepared,
+            ..Self::default()
+        })
+    }
     pub fn Delay(
         &mut self,
         P: &Profile,
@@ -197,6 +291,14 @@ impl State {
         Seed: &mut u64,
     ) -> (Duration, Duration) {
         let O = &P.Rhythm;
+        if P.Random && P.TimingPattern == TimingPattern::Personal && O.PersonalScale {
+            if self.Prepared.is_none() {
+                self.Prepared = crate::personal::Sampler::New(P).ok();
+            }
+            if let Some(Sampler) = self.Prepared.as_mut() {
+                return Sampler.Next(P, Elapsed, Seed);
+            }
+        }
         let B = Base.as_secs_f64() * 1000.0;
         let Delta = self
             .LastElapsed
@@ -302,6 +404,7 @@ mod Tests {
             MaxCps: 100.0,
             ..Profile::default()
         };
+        P.Rhythm.PersonalScale = false;
         P.Rhythm.Training = (0..30)
             .map(|I| Sample {
                 IntervalMs: 80.0 + I as f64,
@@ -372,6 +475,7 @@ mod Tests {
                 TimingPattern: Pattern,
                 ..Profile::default()
             };
+            P.Rhythm.PersonalScale = false;
             P.Rhythm.Training = vec![
                 Sample {
                     IntervalMs: 100.0,

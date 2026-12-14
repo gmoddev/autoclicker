@@ -3,6 +3,7 @@
 
 mod appearance;
 mod click_pattern;
+mod personal;
 mod rhythm;
 mod tester;
 use click_pattern::{PatternSampler, TimingPattern};
@@ -147,7 +148,12 @@ impl Profile {
         if !self.RampSeconds.is_finite() || !(0.01..=3600.0).contains(&self.RampSeconds) {
             return Err("Ramp duration must be 0.01–3600 seconds.".into());
         }
-        let Target = if self.Random {
+        let Target = if self.Random
+            && self.TimingPattern == TimingPattern::Personal
+            && self.Rhythm.PersonalScale
+        {
+            self.Rhythm.PersonalTargetCps
+        } else if self.Random {
             self.MinCps
         } else {
             1000.0 / Ms as f64
@@ -157,13 +163,22 @@ impl Profile {
                 "Ramp starting CPS must not exceed the target CPS (or random minimum).".into(),
             );
         }
+        if self.Random && self.TimingPattern == TimingPattern::Personal && self.Rhythm.PersonalScale
+        {
+            personal::Model::New(self)?;
+        }
         if self.Keys.is_empty() || self.Keys.iter().any(|K| *K == 0 || *K > 254 || *K == 123) {
             return Err("Choose a hotkey. F12 is reserved for emergency stop.".into());
         }
         Ok(())
     }
     fn Delay(&self, Elapsed: f64, Unit: f64) -> Duration {
-        let Target = if self.Random {
+        let Target = if self.Random
+            && self.TimingPattern == TimingPattern::Personal
+            && self.Rhythm.PersonalScale
+        {
+            self.Rhythm.PersonalTargetCps
+        } else if self.Random {
             self.MinCps + (self.MaxCps - self.MinCps) * Unit.clamp(0.0, 1.0)
         } else {
             1000.0 / self.IntervalMs().unwrap_or(100).max(1) as f64
@@ -178,7 +193,7 @@ impl Profile {
 }
 
 fn Encode(Profiles: &[Profile], Selected: usize) -> String {
-    let mut Text = format!("PulseClick 4\nselected {Selected}\n");
+    let mut Text = format!("PulseClick 5\nselected {Selected}\n");
     for P in Profiles {
         let Name = P
             .Name
@@ -254,7 +269,7 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     let Version = Lines.next();
     if !matches!(
         Version,
-        Some("PulseClick 1" | "PulseClick 2" | "PulseClick 3" | "PulseClick 4")
+        Some("PulseClick 1" | "PulseClick 2" | "PulseClick 3" | "PulseClick 4" | "PulseClick 5")
     ) {
         return Err(ParseError());
     }
@@ -264,11 +279,15 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
         .and_then(|L| L.parse::<usize>().ok())
         .ok_or_else(ParseError)?;
     let mut Profiles: Vec<Profile> = vec![];
+    let mut RhythmSeen = Vec::new();
     for Line in Lines {
         let F: Vec<_> = Line.split_whitespace().collect();
         if F.first() == Some(&"profile")
             && F.len()
-                == if matches!(Version, Some("PulseClick 3" | "PulseClick 4")) {
+                == if matches!(
+                    Version,
+                    Some("PulseClick 3" | "PulseClick 4" | "PulseClick 5")
+                ) {
                     26
                 } else if Version == Some("PulseClick 2") {
                     24
@@ -348,9 +367,21 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
                 P.Validate()?;
             }
             Profiles.push(P);
-        } else if F.first() == Some(&"rhythm") && F.len() == 2 && Version == Some("PulseClick 4") {
+            RhythmSeen.push(false);
+        } else if F.first() == Some(&"rhythm")
+            && F.len() == 2
+            && matches!(Version, Some("PulseClick 4" | "PulseClick 5"))
+        {
+            let Seen = RhythmSeen.last_mut().ok_or_else(ParseError)?;
+            if *Seen {
+                return Err(ParseError());
+            }
+            *Seen = true;
             let P = Profiles.last_mut().ok_or_else(ParseError)?;
-            P.Rhythm = rhythm::Options::Decode(&Unhex(F[1]).ok_or_else(ParseError)?)?;
+            P.Rhythm = rhythm::Options::DecodeVersion(
+                &Unhex(F[1]).ok_or_else(ParseError)?,
+                Version == Some("PulseClick 5"),
+            )?;
         } else if F.first() == Some(&"click") && F.len() == 5 {
             let P = Profiles.last_mut().ok_or_else(ParseError)?;
             let C = RecordedClick {
@@ -373,6 +404,9 @@ fn Decode(Text: &str) -> Result<(Vec<Profile>, usize), String> {
     if Profiles.is_empty() || Selected >= Profiles.len() {
         return Err(ParseError());
     }
+    if Version == Some("PulseClick 5") && RhythmSeen.iter().any(|Seen| !Seen) {
+        return Err(ParseError());
+    }
     for P in &Profiles {
         P.Validate()?;
     }
@@ -391,6 +425,7 @@ fn Save(Profiles: &[Profile], Selected: usize) -> Result<(), String> {
             Some("PulseClick 1") => Some(1),
             Some("PulseClick 2") => Some(2),
             Some("PulseClick 3") => Some(3),
+            Some("PulseClick 4") => Some(4),
             _ => None,
         });
     if let Some(Version) = Previous {
@@ -743,7 +778,13 @@ fn RunJobCore<
     let mut RateClicks = 0u64;
     let mut LastProgress = Started;
     let mut PatternState = PatternSampler::default();
-    let mut RhythmState = rhythm::State::default();
+    let mut RhythmState = match rhythm::State::New(P) {
+        Ok(S) => S,
+        Err(E) => {
+            let _ = Tx.send(EngineEvent::Failed(Job.Epoch, E));
+            return;
+        }
+    };
     'Run: loop {
         if !Gate.Current(Job.Epoch) || StopAt.is_some_and(|At| Instant::now() >= At) || !Allows() {
             break;
@@ -1210,7 +1251,22 @@ impl App {
         ));
     }
     unsafe fn UpdateRate(&self) {
-        let Rate = if self.Checked(RANDOM) {
+        let O = &self.Profiles[self.Selected].Rhythm;
+        let ScaledPersonal =
+            self.Checked(RANDOM) && self.Selection(TIMING_PATTERN) == 5 && O.PersonalScale;
+        let Rate = if ScaledPersonal {
+            format!(
+                "Personal target {:.2} clicks/s | {}",
+                O.PersonalTargetCps,
+                if self.Selection(KIND) == 1 {
+                    format!("{:.2} pairs/s", O.PersonalTargetCps / 2.0)
+                } else if O.PersonalBounds {
+                    "Min/Max limits on".into()
+                } else {
+                    "Min/Max limits off".into()
+                }
+            )
+        } else if self.Checked(RANDOM) {
             let Min = self.Get(MINCPS).parse::<f64>().unwrap_or(0.0);
             let Max = self.Get(MAXCPS).parse::<f64>().unwrap_or(0.0);
             if self.Selection(KIND) == 1 {
@@ -1285,7 +1341,22 @@ impl App {
     }
     unsafe fn UpdateAdvancedSummary(&self) {
         let mut Active = Vec::new();
-        if self.Checked(RANDOM) {
+        if self.Checked(RANDOM)
+            && self.Selection(TIMING_PATTERN) == 5
+            && self.Profiles[self.Selected].Rhythm.PersonalScale
+        {
+            let O = &self.Profiles[self.Selected].Rhythm;
+            Active.push(format!(
+                "personal target {:.2} CPS; strength {:.0}%; pauses {}",
+                O.PersonalTargetCps,
+                O.PersonalStrength,
+                if O.PersonalIncludePauses {
+                    "included"
+                } else {
+                    "excluded"
+                }
+            ));
+        } else if self.Checked(RANDOM) {
             Active.push(format!(
                 "{} {}–{} CPS",
                 match self.Selection(TIMING_PATTERN) {
@@ -1478,6 +1549,16 @@ impl App {
     }
     unsafe fn UpdateEnabled(&self) {
         let Editable = !self.Active && self.Recording.is_none();
+        let O = &self.Profiles[self.Selected].Rhythm;
+        let ScaledPersonal = self.Selection(TIMING_PATTERN) == 5 && O.PersonalScale;
+        self.Set(
+            RANDOM,
+            if ScaledPersonal {
+                "Personal rhythm"
+            } else {
+                "Random CPS"
+            },
+        );
         EnableWindow(
             GetDlgItem(self.Window, TIMING_PATTERN),
             (Editable && self.Checked(RANDOM)) as i32,
@@ -1507,7 +1588,10 @@ impl App {
                 EnableWindow(GetDlgItem(self.Window, Id), self.Checked(FOCUS) as i32);
             }
             for Id in [MINCPS, MAXCPS] {
-                EnableWindow(GetDlgItem(self.Window, Id), self.Checked(RANDOM) as i32);
+                EnableWindow(
+                    GetDlgItem(self.Window, Id),
+                    (self.Checked(RANDOM) && (!ScaledPersonal || O.PersonalBounds)) as i32,
+                );
             }
             for Id in [STARTCPS, RAMPSEC] {
                 EnableWindow(GetDlgItem(self.Window, Id), self.Checked(RAMP) as i32);
@@ -1666,9 +1750,12 @@ impl App {
             TESTER => {
                 self.Stop("Clicking tester opened. Clicking is stopped.");
                 self.Armed = false;
-                if let Err(E) =
-                    tester::Open(self.Window, self.Profiles[self.Selected].Rhythm.clone())
-                {
+                if let Err(E) = tester::Open(
+                    self.Window,
+                    self.Profiles[self.Selected].Rhythm.clone(),
+                    self.Get(MINCPS).parse().unwrap_or(8.0),
+                    self.Get(MAXCPS).parse().unwrap_or(12.0),
+                ) {
                     self.Status(&E);
                 }
             }
@@ -1856,15 +1943,6 @@ impl App {
             if Personal {
                 self.Select(TIMING_PATTERN, 5);
                 self.SetCheck(RANDOM, true);
-                let S = &self.Profiles[self.Selected].Rhythm.Training;
-                let Min = S
-                    .iter()
-                    .map(|S| 1000.0 / S.IntervalMs)
-                    .fold(1000.0, f64::min);
-                let Max = S.iter().map(|S| 1000.0 / S.IntervalMs).fold(0.01, f64::max);
-                self.Set(MINCPS, &Min.to_string());
-                self.Set(MAXCPS, &Max.to_string());
-                self.SetCheck(RAMP, false);
             } else if self.Selection(TIMING_PATTERN) == 5
                 && (self.Profiles[self.Selected].Rhythm.Training.len() < 20
                     || self.Profiles[self.Selected].Rhythm.Validation.len() < 20)
@@ -2590,7 +2668,7 @@ unsafe fn MainWindow() {
     }
     let mut Message = MSG::default();
     while GetMessageW(&mut Message, 0, 0, 0) > 0 {
-        if IsDialogMessageW(Window, &Message) == 0 {
+        if !tester::DialogMessage(&mut Message) && IsDialogMessageW(Window, &Message) == 0 {
             TranslateMessage(&Message);
             DispatchMessageW(&Message);
         }
@@ -2622,6 +2700,108 @@ unsafe fn MainWindow() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn PersonalVersionFourKeepsRawTempoAndVersionFiveRequiresItsSettings() {
+        let mut P = Profile {
+            Random: true,
+            TimingPattern: TimingPattern::Personal,
+            ..Profile::default()
+        };
+        P.Rhythm.Training = vec![
+            rhythm::Sample {
+                IntervalMs: 100.0,
+                HoldMs: 25.0
+            };
+            25
+        ];
+        P.Rhythm.Validation = P.Rhythm.Training.clone();
+        let New = Encode(&[P.clone()], 0);
+        assert!(New.starts_with("PulseClick 5"));
+        let Legacy = New
+            .lines()
+            .map(|Line| {
+                if Line == "PulseClick 5" {
+                    return "PulseClick 4".to_string();
+                }
+                if let Some(HexData) = Line.strip_prefix("rhythm ") {
+                    let mut J: serde_json::Value =
+                        serde_json::from_str(&Unhex(HexData).unwrap()).unwrap();
+                    for K in [
+                        "PersonalScale",
+                        "PersonalTargetCps",
+                        "PersonalStrength",
+                        "PersonalIncludePauses",
+                        "PersonalBounds",
+                    ] {
+                        J.as_object_mut().unwrap().remove(K);
+                    }
+                    return format!("rhythm {}", Hex(&J.to_string()));
+                }
+                Line.into()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Loaded = Decode(&Legacy).unwrap().0.remove(0);
+        assert_eq!(Loaded.Rhythm.Training, P.Rhythm.Training);
+        assert!(!Loaded.Rhythm.PersonalScale);
+        let Missing = New
+            .lines()
+            .filter(|L| !L.starts_with("rhythm "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(Decode(&Missing).is_err());
+        assert!(
+            Decode(&(New.clone() + New.lines().find(|L| L.starts_with("rhythm ")).unwrap()))
+                .is_err()
+        );
+    }
+    #[test]
+    fn PersonalTargetReachesEngineWithoutAccumulatingHoldTime() {
+        let mut P = Profile {
+            Random: true,
+            TimingPattern: TimingPattern::Personal,
+            Double: true,
+            Repeat: 30,
+            Ramp: true,
+            StartCps: 20.0,
+            ..Profile::default()
+        };
+        P.Rhythm.PersonalStrength = 0.0;
+        P.Rhythm.Training = vec![
+            rhythm::Sample {
+                IntervalMs: 100.0,
+                HoldMs: 60.0
+            };
+            25
+        ];
+        P.Rhythm.Validation = P.Rhythm.Training.clone();
+        // The old Min/Max remain 8-12 but are disabled for this target.
+        P.Validate().unwrap();
+        let Gate = Gate::New(1);
+        let (Tx, _) = mpsc::channel();
+        let mut Times = vec![];
+        RunJobCore(
+            &Job {
+                Profile: P,
+                Playback: false,
+                Epoch: 1,
+            },
+            &Gate,
+            &Tx,
+            |_, _, Hold| {
+                Times.push(Instant::now());
+                thread::sleep(Hold + Duration::from_millis(2));
+                Ok(())
+            },
+            || true,
+        );
+        assert_eq!(Times.len(), 60);
+        let Cps = 59.0 / Times[59].duration_since(Times[0]).as_secs_f64();
+        eprintln!(
+            "[PulseClick:PersonalTempo] Mock sink with paired holds: {Cps:.3} individual CPS"
+        );
+        assert!((19.0..21.0).contains(&Cps));
+    }
     #[test]
     fn ProfileRoundTrip() {
         let mut P = Profile::default();
@@ -2688,7 +2868,7 @@ mod tests {
             .lines()
             .filter(|L| !L.starts_with("rhythm "))
             .map(|L| {
-                if L == "PulseClick 4" {
+                if L == "PulseClick 5" {
                     "PulseClick 3"
                 } else {
                     L
@@ -2715,7 +2895,7 @@ mod tests {
             .lines()
             .filter(|L| !L.starts_with("rhythm "))
             .map(|L| {
-                if L == "PulseClick 4" {
+                if L == "PulseClick 5" {
                     "PulseClick 1".into()
                 } else if L.starts_with("profile ") {
                     L.split_whitespace().take(20).collect::<Vec<_>>().join(" ")
@@ -2866,7 +3046,7 @@ mod tests {
             .lines()
             .filter(|L| !L.starts_with("rhythm "))
             .map(|L| {
-                if L == "PulseClick 4" {
+                if L == "PulseClick 5" {
                     "PulseClick 2".into()
                 } else if L.starts_with("profile ") {
                     L.split_whitespace().take(24).collect::<Vec<_>>().join(" ")

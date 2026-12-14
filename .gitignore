@@ -3,4 +3,5 @@
 /artifacts/
 /*.exe
 /*.zip
+__pycache__/
 
