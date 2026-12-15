@@ -1424,13 +1424,33 @@ impl App {
                 .parse::<f64>()
                 .map_err(|_| "Enter valid numbers for CPS and ramp duration.".to_string())
         };
+        let Interval = (|| -> Result<_, String> {
+            let V = (U(HOUR)?, U(MINUTE)?, U(SECOND)?, U(MILLI)?);
+            let Ms =
+                V.0.checked_mul(3600000)
+                    .and_then(|N| V.1.checked_mul(60000).and_then(|M| N.checked_add(M)))
+                    .and_then(|N| V.2.checked_mul(1000).and_then(|S| N.checked_add(S)))
+                    .and_then(|N| N.checked_add(V.3));
+            if !Ms.is_some_and(|N| (1..=86400000).contains(&N)) {
+                return Err("Set an interval from 1 millisecond to 24 hours.".into());
+            }
+            Ok(V)
+        })();
+        let Interval = match Interval {
+            Ok(V) => V,
+            Err(_) if self.Checked(RANDOM) => {
+                let Old = &self.Profiles[self.Selected];
+                (Old.Hours, Old.Minutes, Old.Seconds, Old.Millis)
+            }
+            Err(E) => return Err(E),
+        };
         let P = Profile {
             Rhythm: self.Profiles[self.Selected].Rhythm.clone(),
             Name: self.Get(NAME).trim().into(),
-            Hours: U(HOUR)?,
-            Minutes: U(MINUTE)?,
-            Seconds: U(SECOND)?,
-            Millis: U(MILLI)?,
+            Hours: Interval.0,
+            Minutes: Interval.1,
+            Seconds: Interval.2,
+            Millis: Interval.3,
             Button: self.Selection(BUTTON),
             Double: self.Selection(KIND) == 1,
             DurationSeconds: if self.Selection(STOP_KIND) == 2 {
@@ -3783,6 +3803,36 @@ mod tests {
             State.Start(false);
             assert!(!State.Active);
             assert!(State.Get(STATUS).contains("monitoring is unavailable"));
+            let Saved = State.Profiles[0].clone();
+            let mut Personal = Profile {
+                Random: true,
+                TimingPattern: TimingPattern::Personal,
+                ..Profile::default()
+            };
+            Personal.Rhythm.Training = vec![
+                rhythm::Sample {
+                    IntervalMs: 100.0,
+                    HoldMs: 20.0
+                };
+                25
+            ];
+            Personal.Rhythm.Validation = Personal.Rhythm.Training.clone();
+            State.Profiles[0] = Personal;
+            State.LoadProfile();
+            for Bad in ["", "0.5", "-1", "18446744073709551616"] {
+                State.Set(MILLI, Bad);
+                assert!(
+                    State.ReadProfile().is_ok(),
+                    "Disabled interval blocked personal mode: {Bad}"
+                );
+                State.SetCheck(RANDOM, false);
+                assert!(State.ReadProfile().is_err());
+                State.SetCheck(RANDOM, true);
+            }
+            State.Set(MILLI, "0");
+            assert!(State.ReadProfile().is_ok());
+            State.Profiles[0] = Saved;
+            State.LoadProfile();
             // A view switch must not discard partially entered values or force validation.
             State.Set(MINCPS, "draft");
             State.ApplyView(ViewMode::Advanced);

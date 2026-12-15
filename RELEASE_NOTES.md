@@ -1,3 +1,7 @@
+PulseClick 1.9.1 fixes Personal rhythm failing to start when an overridden fixed-interval field contains a blank, decimal, negative or oversized value. Valid fixed intervals are retained; invalid unused drafts fall back to the previously saved interval. Fixed-rate mode still validates its interval normally.
+
+Regression coverage exercises those values and an all-zero disabled interval in real native controls.
+
 PulseClick 1.9 adds target-scaled personal rhythm.
 
 - Set a personal average CPS independently from instantaneous Min/Max limits. Fresh settings default to 20 CPS.
